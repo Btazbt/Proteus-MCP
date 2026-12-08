@@ -23,11 +23,17 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shfylqlby/Proteus-MCP.git"
+    "url": "https://github.com/Btazbt/Proteus-MCP"
   },
-  "homepage": "https://github.com/shfylqlby/Proteus-MCP",
+  "homepage": "https://github.com/Btazbt/Proteus-MCP",
+  "bugs": {
+    "url": "https://github.com/Btazbt/Proteus-MCP/issues"
+  },
   "license": "MIT",
-  "author": "Shofiyul Qalby",
+  "author": "Brian C Thompson",
+  "contributors": [
+    "shfylqlby (original author)"
+  ],
   "engines": {
     "node": ">=18"
   }

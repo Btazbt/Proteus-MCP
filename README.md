@@ -15,10 +15,11 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Upstream package | `@shfylqlby/proteus-mcp@1.0.0` |
 | Tarball integrity | `sha512-3KNodD5e+v0TE87i7OHZiP2uzyODH9jKh19L6IaLzszh0Y5LOkq2rWv4bgwlQ3sCr04470FI0av9ob/AIfw05Q==` |
 | Import tag | [`v1.0.0-upstream`](https://github.com/Btazbt/Proteus-MCP/tree/v1.0.0-upstream) |
-| Author | Shofiyul Qalby |
+| Original author | shfylqlby |
+| Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Copyright remains with Shofiyul Qalby. Version 1.0.1 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.1 is the maintained line in this repository.
 
 ## Requirements
 
@@ -184,4 +185,6 @@ See [SECURITY.md](SECURITY.md). Report vulnerabilities through the Security tab 
 
 ## License
 
-MIT. Copyright (c) 2026 Shofiyul Qalby. See [LICENSE](LICENSE).
+MIT. Copyright (c) 2026 Shofiyul Qalby. Copyright (c) 2026 Brian C Thompson. See [LICENSE](LICENSE).
+
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby.
