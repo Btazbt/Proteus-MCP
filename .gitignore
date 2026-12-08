@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+.venv/
+venv/
+env/
+
+# Packaging
+build/
+dist/
+*.egg
+
+# npm
+node_modules/
+
+# Editor and OS
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+
+# Backups
+*.bak*
+
+# Local
+*.log
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

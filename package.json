@@ -1,0 +1,32 @@
+{
+  "name": "@shfylqlby/proteus-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for Proteus 8 Professional EDA",
+  "type": "commonjs",
+  "bin": {
+    "proteus-mcp": "bin/index.js"
+  },
+  "files": [
+    "bin",
+    "proteus_mcp/*.py",
+    "README.md",
+    "LICENSE",
+    "skills"
+  ],
+  "keywords": [
+    "mcp",
+    "proteus",
+    "eda",
+    "circuit-simulation"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shfylqlby/Proteus-MCP.git"
+  },
+  "homepage": "https://github.com/shfylqlby/Proteus-MCP",
+  "license": "MIT",
+  "author": "Shofiyul Qalby",
+  "engines": {
+    "node": ">=18"
+  }
+}
