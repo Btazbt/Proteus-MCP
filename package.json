@@ -1,6 +1,6 @@
 {
   "name": "@shfylqlby/proteus-mcp",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "MCP server for Proteus 8 Professional EDA",
   "type": "commonjs",
   "bin": {
@@ -9,8 +9,10 @@
   "files": [
     "bin",
     "proteus_mcp/*.py",
+    "proteus_mcp/*.ps1",
     "README.md",
     "LICENSE",
+    "CHANGELOG.md",
     "skills"
   ],
   "keywords": [

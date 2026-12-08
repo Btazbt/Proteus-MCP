@@ -12,6 +12,7 @@ import time
 import zipfile
 import subprocess
 import platform
+import re
 from pathlib import Path
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -42,10 +43,260 @@ if IS_WINDOWS:
     KEYEVENTF_KEYUP = 0x0002
     WM_CLOSE = 0x0010
     SW_RESTORE = 9
+
+    # --- patched 2026-12-07: SendInput structures ---
+    VK_LSHIFT = 0xA0
+    KEYEVENTF_EXTENDEDKEY = 0x0001
+    KEYEVENTF_SCANCODE = 0x0008
+    MAPVK_VK_TO_VSC = 0
+    INPUT_KEYBOARD = 1
+    INPUT_MOUSE = 0
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    WM_LBUTTONDOWN = 0x0201
+    WM_LBUTTONUP = 0x0202
+    MK_LBUTTON = 0x0001
+    SW_SHOW = 5
+    WM_GETTEXT = 0x000D
+    WM_GETTEXTLENGTH = 0x000E
+    SRCCOPY = 0x00CC0020
+
+    ULONG_PTR = ctypes.c_size_t
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ULONG_PTR)]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                    ("wParamH", wintypes.WORD)]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+    user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+    user32.MapVirtualKeyW.restype = wintypes.UINT
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    # Keys whose scan codes carry the E0 prefix (extended keys).
+    EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E,
+                    0x5B, 0x5C, 0x5D, 0x6F, 0x90, 0xA3, 0xA5}
 else:
     user32 = None
     kernel32 = None
     WNDENUMPROC = None
+
+
+# ================= KEYSTROKE / FOCUS / SIM-STATE HELPERS (patched 2026-12-07) =================
+
+def _key_input(vk, keyup):
+    scan = user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
+    flags = 0
+    if vk in EXTENDED_VKS:
+        flags |= KEYEVENTF_EXTENDEDKEY
+    if keyup:
+        flags |= KEYEVENTF_KEYUP
+    inp = INPUT()
+    inp.type = INPUT_KEYBOARD
+    if vk == VK_PAUSE:
+        # Pause/Break is the E1 1D 45 sequence; the virtual-key form is the reliable one.
+        inp.ki = KEYBDINPUT(VK_PAUSE, 0x45, flags, 0, 0)
+    else:
+        # Virtual-key event that also carries the real scan code (no KEYEVENTF_SCANCODE flag).
+        inp.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+    return inp
+
+
+def send_chord(modifiers, vk, delay=0.06):
+    """Press modifiers, press+release vk, release modifiers in reverse order. Returns events sent."""
+    seq = [_key_input(m, False) for m in modifiers]
+    seq.append(_key_input(vk, False))
+    seq.append(_key_input(vk, True))
+    seq += [_key_input(m, True) for m in reversed(modifiers)]
+    sent = 0
+    for ev in seq:
+        arr = (INPUT * 1)(ev)
+        sent += user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+        time.sleep(delay)
+    return sent, len(seq)
+
+
+def send_mouse_click(x, y):
+    """Real left click at screen coords (x, y) via SendInput (absolute, virtual-desktop aware)."""
+    vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    vy = user32.GetSystemMetrics(77)
+    vw = user32.GetSystemMetrics(78) or user32.GetSystemMetrics(0)
+    vh = user32.GetSystemMetrics(79) or user32.GetSystemMetrics(1)
+    ax = int((x - vx) * 65535 / max(vw - 1, 1))
+    ay = int((y - vy) * 65535 / max(vh - 1, 1))
+    flags_base = 0x8000 | 0x4000  # ABSOLUTE | VIRTUALDESK
+    sent = 0
+    for fl in (0x0001, 0x0002, 0x0004):  # MOVE, LEFTDOWN, LEFTUP
+        inp = INPUT()
+        inp.type = INPUT_MOUSE
+        inp.mi = MOUSEINPUT(ax, ay, 0, flags_base | fl, 0, 0)
+        arr = (INPUT * 1)(inp)
+        sent += user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+        time.sleep(0.05)
+    return sent
+
+
+def force_foreground(hwnd):
+    """Bring hwnd to the foreground, using the AttachThreadInput trick to beat the foreground lock."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    cur = kernel32.GetCurrentThreadId()
+    fg = user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached = []
+    for tid in (fg_tid, tgt_tid):
+        if tid and tid != cur and tid not in attached:
+            if user32.AttachThreadInput(cur, tid, True):
+                attached.append(tid)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        for tid in attached:
+            user32.AttachThreadInput(cur, tid, False)
+    time.sleep(0.25)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def _window_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _window_text(hwnd):
+    n = user32.SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0)
+    buf = ctypes.create_unicode_buffer(int(n) + 2)
+    user32.SendMessageW(hwnd, WM_GETTEXT, int(n) + 1, ctypes.addressof(buf))
+    return buf.value
+
+
+def proteus_child_controls(main_hwnd):
+    """Visible child controls of the Proteus main window: list of dicts with hwnd, class, text, rect."""
+    out = []
+
+    def cb(h, _):
+        if user32.IsWindowVisible(h):
+            r = wintypes.RECT()
+            user32.GetWindowRect(h, ctypes.byref(r))
+            out.append({"hwnd": h, "class": _window_class(h), "text": _window_text(h),
+                        "rect": (r.left, r.top, r.right, r.bottom)})
+        return True
+
+    user32.EnumChildWindows(main_hwnd, WNDENUMPROC(cb), 0)
+    return out
+
+
+# Prefer the helper shipped beside this module. Fall back to the test-machine
+# layout, where ocr_region.ps1 sat three directories above server.py.
+_SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+_OCR_NEXT_TO_SERVER = os.path.join(_SERVER_DIR, "ocr_region.ps1")
+_OCR_LEGACY = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "ocr_region.ps1",
+)
+OCR_SCRIPT = _OCR_NEXT_TO_SERVER if os.path.exists(_OCR_NEXT_TO_SERVER) else _OCR_LEGACY
+
+
+def ocr_status_bar(main_hwnd):
+    """OCR the Proteus bottom status bar (message counter + animation state) with Windows OCR.
+
+    Returns the recognized text, or None if OCR is unavailable.
+    """
+    if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
+        return None
+    anim = find_animation_toolbar(main_hwnd)
+    r = wintypes.RECT()
+    user32.GetWindowRect(main_hwnd, ctypes.byref(r))
+    if anim:
+        left = anim["rect"][2] + 4
+        top = anim["rect"][1] - 4
+        bottom = anim["rect"][3] + 4
+    else:
+        left = r.left + 170
+        top = r.bottom - 36
+        bottom = r.bottom - 4
+    right = min(left + 620, r.right - 250)
+    out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_statusbar.png")
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
+             "-L", str(left), "-T", str(top), "-R", str(right), "-B", str(bottom), "-Out", out],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def read_sim_state(main_hwnd):
+    """Read the animation status from the Proteus status bar.
+
+    Proteus shows 'ANIMATING: <time>' while running, 'PAUSED: <time>' while paused, and neither
+    when stopped (after a stop it shows 'VSM debugging session has ended.'). The status bar is
+    custom-drawn, so its text is read with Windows OCR.
+
+    Returns dict: state = running | paused | stopped | unknown, the OCR text, message count.
+    """
+    text = ocr_status_bar(main_hwnd)
+    if text is None:
+        return {"state": "unknown", "status_bar": None, "message_count": None}
+    up = text.upper()
+    if "ANIMATING" in up:
+        state = "running"
+    elif "PAUSED" in up:
+        state = "paused"
+    elif text.strip() == "":
+        state = "unknown"
+    else:
+        state = "stopped"
+    m = None
+    mm = re.search(r"(\d+)\s*Message", text, re.I)
+    if mm:
+        m = int(mm.group(1))
+    return {"state": state, "status_bar": text, "message_count": m}
+
+
+def find_animation_toolbar(main_hwnd):
+    for c in proteus_child_controls(main_hwnd):
+        if c["text"].strip().lower() == "animation":
+            return c
+    return None
 
 
 def resolve_proteus_paths():
@@ -187,9 +438,7 @@ def focus_proteus():
             break
 
     hwnd = target["hwnd"]
-    user32.ShowWindow(hwnd, SW_RESTORE)
-    user32.SetForegroundWindow(hwnd)
-    time.sleep(0.3)
+    target["foreground"] = force_foreground(hwnd) if IS_WINDOWS else False
     return target
 
 
@@ -246,68 +495,151 @@ def tool_proteus_launch(args):
     return {"status": "started", "pid": proc.pid, "project": project_path or "blank"}
 
 
-def tool_proteus_start_sim(_args):
-    """Start or resume interactive circuit simulation (sends F12)."""
-    if not IS_WINDOWS:
-        return {"error": "Only supported on Windows."}
+def _sim_snapshot(target):
+    st = read_sim_state(target["hwnd"])
+    return st
 
+
+def _wait_for_state(target, wanted, timeout=3.0):
+    """Poll the status bar until the sim state is one of `wanted` or timeout. Returns last snapshot."""
+    deadline = time.time() + timeout
+    st = read_sim_state(target["hwnd"])
+    while st["state"] not in wanted and time.time() < deadline:
+        time.sleep(0.25)
+        st = read_sim_state(target["hwnd"])
+    return st
+
+
+def _prepare(tool_label):
+    if not IS_WINDOWS:
+        return None, {"error": "Only supported on Windows."}
     target = focus_proteus()
     if not target:
-        return {"error": "Proteus is not running or no active window found."}
+        return None, {"error": "Proteus is not running or no active window found."}
+    return target, None
 
-    user32.keybd_event(VK_F12, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_F12, 0, KEYEVENTF_KEYUP, 0)
 
+def tool_proteus_start_sim(_args):
+    """Start or resume interactive circuit simulation (sends F12)."""
+    target, err = _prepare("start")
+    if err:
+        return err
+    before = _sim_snapshot(target)
+    sent, total = send_chord([], VK_F12)
+    after = _wait_for_state(target, {"running"})
     return {
-        "status": "simulation_started",
+        "status": "simulation_running" if after["state"] == "running" else "start_sent_not_verified",
         "action": "sent_F12",
+        "events_sent": f"{sent}/{total}",
+        "foreground": bool(target.get("foreground")),
+        "state_before": before["state"],
+        "state_after": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
         "target_window": target["title"],
     }
 
 
-def tool_proteus_stop_sim(_args):
-    """Stop interactive circuit simulation (sends Shift+F12)."""
-    if not IS_WINDOWS:
-        return {"error": "Only supported on Windows."}
+def tool_proteus_stop_sim(args):
+    """Stop interactive circuit simulation (Proteus shortcut: Shift+Pause), then verify via the status bar.
 
-    target = focus_proteus()
-    if not target:
-        return {"error": "Proteus is not running or no active window found."}
+    Falls back to clicking the Stop button on the Animation toolbar if Shift+Pause did not stop it.
+    """
+    target, err = _prepare("stop")
+    if err:
+        return err
+    before = _sim_snapshot(target)
+    attempts = []
 
-    user32.keybd_event(VK_SHIFT, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_F12, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_F12, 0, KEYEVENTF_KEYUP, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0)
+    if before["state"] == "stopped":
+        return {
+            "status": "already_stopped",
+            "state_before": before["state"],
+            "status_bar": before["status_bar"],
+            "target_window": target["title"],
+        }
 
+    sent, total = send_chord([VK_LSHIFT], VK_PAUSE)
+    after = _wait_for_state(target, {"stopped"})
+    attempts.append({"method": "Shift+Pause (SendInput)", "events_sent": f"{sent}/{total}",
+                     "state_after": after["state"]})
+
+    if after["state"] != "stopped" and not args.get("no_fallback"):
+        click = click_animation_stop(target["hwnd"])
+        after = _wait_for_state(target, {"stopped"})
+        attempts.append({"method": "click Animation toolbar Stop button", "detail": click,
+                         "state_after": after["state"]})
+
+    if after["state"] == "stopped":
+        status = "simulation_stopped"
+    elif after["state"] == "unknown":
+        status = "stop_sent_unverified"
+    else:
+        status = "stop_failed_still_" + after["state"]
     return {
-        "status": "simulation_stopped",
-        "action": "sent_Shift+F12",
+        "status": status,
+        "attempts": attempts,
+        "foreground": bool(target.get("foreground")),
+        "state_before": before["state"],
+        "state_after": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
         "target_window": target["title"],
     }
 
 
 def tool_proteus_pause_sim(_args):
     """Pause or unpause interactive simulation (sends Pause key)."""
-    if not IS_WINDOWS:
-        return {"error": "Only supported on Windows."}
-
-    target = focus_proteus()
-    if not target:
-        return {"error": "Proteus is not running or no active window found."}
-
-    user32.keybd_event(VK_PAUSE, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_PAUSE, 0, KEYEVENTF_KEYUP, 0)
-
+    target, err = _prepare("pause")
+    if err:
+        return err
+    before = _sim_snapshot(target)
+    sent, total = send_chord([], VK_PAUSE)
+    time.sleep(0.5)
+    after = _sim_snapshot(target)
     return {
-        "status": "simulation_paused_or_resumed",
+        "status": "simulation_" + after["state"] if after["state"] != "unknown" else "pause_sent_unverified",
         "action": "sent_PAUSE",
+        "events_sent": f"{sent}/{total}",
+        "foreground": bool(target.get("foreground")),
+        "state_before": before["state"],
+        "state_after": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
         "target_window": target["title"],
     }
+
+
+STOP_BUTTON_FRACTION = 0.83  # measured: Stop icon centre ~x=320 in animation toolbar 194..346
+
+
+def click_animation_stop(main_hwnd):
+    """Click the Stop button (4th button: Run, Advance, Pause, Stop) on the Animation toolbar."""
+    tb = find_animation_toolbar(main_hwnd)
+    if not tb:
+        return {"error": "Animation toolbar not found"}
+    l, t, r, b = tb["rect"]
+    target_hwnd = tb["hwnd"]
+    # Prefer the real ToolbarWindow32 inside the "Animation" band.
+    for c in proteus_child_controls(main_hwnd):
+        if c["class"] == "ToolbarWindow32" and l <= c["rect"][0] and c["rect"][2] <= r + 2 \
+                and abs(c["rect"][1] - t) <= 4:
+            l, t, r, b = c["rect"]
+            target_hwnd = c["hwnd"]
+            break
+    w = r - l
+    h = b - t
+    x_screen = l + int(w * STOP_BUTTON_FRACTION)
+    y_screen = t + h // 2
+    pt = wintypes.POINT(x_screen, y_screen)
+    user32.ScreenToClient(target_hwnd, ctypes.byref(pt))
+    lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+    fg_before = user32.GetForegroundWindow()
+    force_foreground(main_hwnd)
+    sent = send_mouse_click(x_screen, y_screen)
+    return {"toolbar_hwnd": target_hwnd, "toolbar_rect": (l, t, r, b),
+            "screen_xy": (x_screen, y_screen), "client_xy": (pt.x, pt.y),
+            "mouse_events_sent": f"{sent}/3"}
 
 
 def tool_proteus_inspect_project(args):
@@ -454,7 +786,7 @@ TOOLS = [
     },
     {
         "name": "proteus_stop_sim",
-        "description": "Stop the interactive simulation in the active Proteus window (Shift+F12).",
+        "description": "Stop the interactive simulation in the active Proteus window (Proteus shortcut Shift+Pause; falls back to the Animation toolbar Stop button). Verifies via the status bar.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -558,7 +890,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.0"
+                    "version": "1.0.1"
                 }
             }
         })

@@ -1,6 +1,6 @@
 ---
 name: proteus-mcp
-description: Control Proteus 8 Professional EDA via MCP — inspect .pdsprj projects, launch schematics, control interactive simulation (F12/Shift+F12/Pause), search sample circuits, and run batch SPICE simulations.
+description: Control Proteus 8 Professional EDA via MCP — inspect .pdsprj projects, launch schematics, control interactive simulation (F12/Shift+Pause/Pause), search sample circuits, and run batch SPICE simulations.
 ---
 
 # Proteus 8 Professional MCP Integration
@@ -19,7 +19,7 @@ Use this skill when interacting with Proteus 8 Professional (`PDS.EXE`), electro
 3. **Interactive Simulation Control**:
    - `proteus_start_sim`: Starts or resumes interactive simulation (sends F12).
    - `proteus_pause_sim`: Toggles pause on the simulation (sends Pause key).
-   - `proteus_stop_sim`: Halts the simulation (sends Shift+F12).
+   - `proteus_stop_sim`: Halts the simulation (sends Shift+Pause, then verifies the status bar).
 
 4. **Offline Project Inspection**:
    Use `proteus_inspect_project(project_path="path/to/circuit.pdsprj")` to inspect the XML manifest, schematics, and embedded files inside the `.pdsprj` ZIP container without opening the GUI.
