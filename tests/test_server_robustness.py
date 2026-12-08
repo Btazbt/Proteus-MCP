@@ -6,11 +6,16 @@ import unittest
 
 from proteus_mcp.server import (
     _elapsed_seconds,
+    _output_text,
+    blocking_dialog_title,
     choose_models_dir,
     classify_prospice_log,
     classify_status_bar,
+    clock_field_rect,
     coerce_tool_args,
     pause_plan,
+    prospice_timeout_payload,
+    run_for_elapsed,
     status_bar_left,
     stop_clicks_first,
     tool_proteus_read_project,
@@ -43,9 +48,31 @@ class StatusAndArgsTests(unittest.TestCase):
     def test_elapsed_uses_the_sim_clock_only(self):
         noisy = "ANIMATING: (CPU load 10%) | -6100.0 y: | +4100.0"
         self.assertIsNone(_elapsed_seconds(noisy))
+        self.assertIsNone(_elapsed_seconds("ANIMATING: load 97.)"))
         self.assertAlmostEqual(_elapsed_seconds("ANIMATING: 00:00:01.65 (CPU load 10%)"), 1.65)
         self.assertAlmostEqual(_elapsed_seconds("PAUSED: 00:00:02.00"), 2.0)
+        self.assertAlmostEqual(_elapsed_seconds("ANIMATING: OO:OO:29.9 (CPU load 5%)"), 29.9)
+        self.assertAlmostEqual(_elapsed_seconds("PAUSED: 0 0:00:02.00"), 2.0)
+        self.assertAlmostEqual(_elapsed_seconds("ANIMATING: O0:0O:1O.5"), 10.5)
         self.assertLess(_elapsed_seconds("ANIMATING: 00:00:01.65"), 2)
+        self.assertEqual(run_for_elapsed(None, 2.1, 2), (2.1, "wall_clock"))
+        self.assertEqual(run_for_elapsed(1.65, 17, 2)[1], None)
+        self.assertEqual(run_for_elapsed(29.9, 2, 2), (29.9, "ocr"))
+        self.assertEqual(clock_field_rect(350, 700, 900, 724)[:2], (518, 694))
+
+    def test_dialog_and_missing_stdout(self):
+        title = blocking_dialog_title(["Reports Uploading"])
+        self.assertEqual(title, "Reports Uploading")
+        body = blocking_dialog_title([
+            "Do you want reports regarding recently experienced problems to be uploaded to Labcenter server?",
+        ])
+        self.assertIn("Labcenter", body)
+        self.assertIsNone(blocking_dialog_title(["Schematic Capture"]))
+        self.assertEqual(_output_text(None), "")
+        payload = prospice_timeout_payload(60, "PROSPICE banner\n", None)
+        self.assertEqual(payload["status"], "prospice_timeout")
+        self.assertIn("banner", payload["log_tail"])
+        self.assertTrue(payload["killed"])
 
     def test_status_crop_starts_at_the_toolbar_not_the_band(self):
         band = (194, 700, 440, 724)

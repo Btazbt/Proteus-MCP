@@ -19,7 +19,7 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.3 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.4 is the maintained line in this repository.
 
 Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz). The Python reader in this repository is separate from that project.
 

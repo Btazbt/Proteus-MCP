@@ -5,7 +5,7 @@ import struct
 import unittest
 import zipfile
 
-from proteus_mcp.project_read import _cdb_pins, parse_dsn, read_project
+from proteus_mcp.project_read import _cdb_pins, _instance_ref, parse_dsn, read_project
 
 
 def _i32(value):
@@ -84,7 +84,7 @@ def _bare_wire():
     )
 
 
-def _component_body(device, props="{TOL=1%}", ident=None, value=None):
+def _component_body(device, props="{TOL=1%}", ident=None, value=None, object_index=7):
     labels = b""
     if ident is not None:
         labels += _label("COMPONENT ID", ident)
@@ -92,7 +92,7 @@ def _component_body(device, props="{TOL=1%}", ident=None, value=None):
         labels += _label("COMPONENT VALUE", value)
     labels += _label("PROPERTIES", props)
     body = struct.pack("<i", len(props)) + struct.pack("<H", 1) + _pstr(device)
-    body += struct.pack("<iiii", 10, 20, 0, 7) + struct.pack("<ii", 0, 0) + b"\x00" + _i32(0)
+    body += struct.pack("<iiii", 10, 20, 0, object_index) + struct.pack("<ii", 0, 0) + b"\x00" + _i32(0)
     return labels + body
 
 
@@ -121,9 +121,9 @@ def _dsn_with_terminal(name):
     return blob
 
 
-def _dsn_device_only(device):
+def _dsn_device_only(device, object_index=63):
     wire = _bare_wire()
-    comp = _component_body(device, props="")
+    comp = _component_body(device, props="", object_index=object_index)
     objects = wire + comp
     blob, object_at = _section_blob(objects)
     pin_at = object_at + len(objects) - 4
@@ -197,9 +197,15 @@ class ProjectReadTests(unittest.TestCase):
         self.assertIn("110AC+", report["nets"][0]["pins"])
 
     def test_unannotated_instance_and_negative_index(self):
-        blob = _dsn_device_only("RES#63")
+        blob = _dsn_device_only("RES", 63)
         parsed = parse_dsn(blob)
         self.assertEqual([part["ref"] for part in parsed["components"]], ["RES#63"])
+        self.assertEqual(parsed["components"][0]["object_index"], 63)
+        volt = parse_dsn(_dsn_device_only("$IDC VOLTMETER", 10))
+        self.assertEqual([part["ref"] for part in volt["components"]], ["$IDC VOLTMETER#10"])
+        self.assertEqual(_instance_ref("SWITCH", 14), "SWITCH#14")
+        self.assertEqual(_instance_ref("BAD\x01", 1), "")
+        self.assertEqual(_instance_ref("RES", -1), "")
         self.assertEqual(_cdb_pins(b"", -5, "R1", 1), [])
         self.assertEqual(_cdb_pins(b"", 0x10000, "R1", 1), [])
         self.assertEqual(_cdb_pins(b"", 1, "", 1), [])

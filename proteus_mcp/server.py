@@ -235,16 +235,19 @@ _OCR_LEGACY = os.path.join(
 OCR_SCRIPT = _OCR_NEXT_TO_SERVER if os.path.exists(_OCR_NEXT_TO_SERVER) else _OCR_LEGACY
 
 
-def ocr_status_bar(main_hwnd):
-    """OCR the Proteus bottom status bar (message counter + animation state) with Windows OCR.
+def _output_text(value):
+    """subprocess stdout/stderr is None when PYTHONUTF8 leaves the pipe undecoded."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
 
-    Returns the recognized text, or None if OCR is unavailable.
-    """
-    if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
-        return None
+
+def _status_bar_rect(main_hwnd):
     anim = find_animation_toolbar(main_hwnd)
-    r = wintypes.RECT()
-    user32.GetWindowRect(main_hwnd, ctypes.byref(r))
+    bounds = wintypes.RECT()
+    user32.GetWindowRect(main_hwnd, ctypes.byref(bounds))
     if anim:
         toolbars = [
             child["rect"] for child in proteus_child_controls(main_hwnd)
@@ -254,23 +257,66 @@ def ocr_status_bar(main_hwnd):
         top = anim["rect"][1] - 4
         bottom = anim["rect"][3] + 4
     else:
-        left = r.left + 170
-        top = r.bottom - 36
-        bottom = r.bottom - 4
-    right = min(left + 620, r.right - 250)
-    out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_statusbar.png")
+        left = bounds.left + 170
+        top = bounds.bottom - 36
+        bottom = bounds.bottom - 4
+    right = min(left + 620, bounds.right - 250)
+    return left, top, right, bottom
+
+
+def clock_field_rect(left, top, right, bottom):
+    """Tight crop of the hh:mm:ss field, right of ANIMATING: and left of (CPU)."""
+    clock_left = int(left) + 168
+    clock_right = min(int(right), int(left) + 360)
+    if clock_right <= clock_left + 24:
+        clock_right = min(int(right), clock_left + 180)
+    return clock_left, int(top) - 6, clock_right, int(bottom) + 6
+
+
+def _run_ocr_script(left, top, right, bottom, out, preprocess=False):
+    if not os.path.exists(OCR_SCRIPT) or right <= left or bottom <= top:
+        return 1, "", "empty crop"
+    cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
+           "-L", str(int(left)), "-T", str(int(top)), "-R", str(int(right)), "-B", str(int(bottom)),
+           "-Out", out]
+    if preprocess:
+        cmd.append("-Preprocess")
     try:
-        res = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
-             "-L", str(left), "-T", str(top), "-R", str(right), "-B", str(bottom), "-Out", out],
-            capture_output=True, text=True, timeout=30,
+        completed = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except Exception:
+    except Exception as exc:
+        return 1, "", str(exc)
+    return completed.returncode, _output_text(completed.stdout).strip(), _output_text(completed.stderr).strip()
+
+
+def ocr_status_bar(main_hwnd):
+    """OCR the Proteus bottom status bar (message counter + animation state) with Windows OCR.
+
+    Returns the recognized text, or None if OCR is unavailable.
+    """
+    if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
         return None
-    if res.returncode != 0:
+    left, top, right, bottom = _status_bar_rect(main_hwnd)
+    out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_statusbar.png")
+    code, text, _err = _run_ocr_script(left, top, right, bottom, out, preprocess=True)
+    if code != 0:
         return None
-    return res.stdout.strip()
+    return text
+
+
+def ocr_clock_field(main_hwnd):
+    """OCR only the simulation clock, binarized and upscaled, when the wide strip drops digits."""
+    if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
+        return None
+    left, top, right, bottom = _status_bar_rect(main_hwnd)
+    clock = clock_field_rect(left, top, right, bottom)
+    out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_clock.png")
+    code, text, _err = _run_ocr_script(*clock, out, preprocess=True)
+    if code != 0:
+        return None
+    return text
 
 
 def read_sim_state(main_hwnd):
@@ -529,6 +575,62 @@ def tool_proteus_status(_args):
     }
 
 
+_BLOCKING_DIALOG_MARKERS = (
+    "reports uploading",
+    "uploaded to labcenter",
+    "recently experienced problems",
+    "do you want reports",
+)
+
+
+def blocking_dialog_title(titles):
+    """Return the first title that is a known Proteus modal, or None."""
+    for title in titles or []:
+        low = (title or "").lower()
+        if any(marker in low for marker in _BLOCKING_DIALOG_MARKERS):
+            return title
+    return None
+
+
+def _dialog_body(hwnd):
+    texts = []
+    for child in proteus_child_controls(hwnd):
+        text = (child.get("text") or "").strip()
+        low = text.lower().replace("&", "")
+        if not text or low in ("yes", "no", "ok", "cancel", "don't ask again", "dont ask again"):
+            continue
+        texts.append(text)
+    return " ".join(texts)[:500]
+
+
+def _click_button_named(hwnd, name):
+    """Click a button whose caption is exactly name. Never clicks 'Don't ask again'."""
+    wanted = name.strip().lower()
+    for child in proteus_child_controls(hwnd):
+        text = (child.get("text") or "").strip().lower().replace("&", "")
+        if text != wanted:
+            continue
+        left, top, right, bottom = child["rect"]
+        if right <= left or bottom <= top:
+            continue
+        send_mouse_click((left + right) // 2, (top + bottom) // 2)
+        return True
+    return False
+
+
+def _blocking_dialog(windows):
+    for window in windows or []:
+        title = window.get("title") or ""
+        if blocking_dialog_title([title]):
+            body = _dialog_body(window["hwnd"]) if IS_WINDOWS else ""
+            return title, body or title
+        if IS_WINDOWS:
+            body = _dialog_body(window["hwnd"])
+            if blocking_dialog_title([body]):
+                return title or "Reports Uploading", body
+    return None
+
+
 def tool_proteus_launch(args):
     """Launch Proteus 8 Professional, optionally loading a .pdsprj project file."""
     if not IS_WINDOWS:
@@ -547,13 +649,31 @@ def tool_proteus_launch(args):
         cmd.append(str(p))
 
     proc = subprocess.Popen(cmd)
+    dismiss = _flag(args, "dismiss_dialogs", False)
 
     # Wait briefly for a window owned by this process. Another Proteus
-    # instance already on screen is not this launch.
+    # instance already on screen is not this launch. A Labcenter report
+    # dialog is not a successful launch.
     for _ in range(8):
         time.sleep(0.5)
         wins = find_proteus_windows()
         owned = [window for window in wins if window["pid"] == proc.pid]
+        dialog = _blocking_dialog(owned)
+        if dialog and dismiss:
+            for window in owned:
+                _click_button_named(window["hwnd"], "no")
+            time.sleep(0.4)
+            continue
+        if dialog:
+            title, body = dialog
+            return {
+                "status": "blocked_by_dialog",
+                "pid": proc.pid,
+                "project": project_path or "blank",
+                "dialog_title": title,
+                "dialog_text": body,
+                "active_windows": owned,
+            }
         if owned:
             return {
                 "status": "launched",
@@ -625,40 +745,74 @@ def _click_tab(tab_hwnd, index):
     return True
 
 
-def _ensure_schematic_capture(target):
-    """Simulation keys hit whatever document tab is active. Project Notes ignores them."""
+def _view_kind(target):
     title = target.get("title") or ""
     kind = _tab_kind(title)
     active = title
     tab_hwnd = None
+    texts, current = [], -1
     if IS_WINDOWS:
         for child in proteus_child_controls(target["hwnd"]):
             if child["class"] == "SysTabControl32":
                 tab_hwnd = child["hwnd"]
                 break
-    texts, current = [], -1
-    if tab_hwnd:
-        texts, current = _tab_texts(tab_hwnd)
-        if 0 <= current < len(texts) and texts[current]:
-            active = texts[current]
-            kind = _tab_kind(active) or kind
+        if tab_hwnd:
+            texts, current = _tab_texts(tab_hwnd)
+            if 0 <= current < len(texts) and texts[current]:
+                active = texts[current]
+                kind = _tab_kind(active) or kind
+    return kind, active, tab_hwnd, texts
+
+
+def _click_schematic_child(main_hwnd):
+    for child in proteus_child_controls(main_hwnd):
+        if _tab_kind(child.get("text") or "") != "schematic":
+            continue
+        left, top, right, bottom = child["rect"]
+        if right <= left or bottom <= top:
+            continue
+        send_mouse_click((left + right) // 2, (top + bottom) // 2)
+        return True
+    return False
+
+
+def _ensure_schematic_capture(target, auto_switch=True):
+    """Simulation keys hit whatever document tab is active. Project Notes ignores them.
+
+    auto_switch tries the Schematic Capture tab first. wrong_tab is the result
+    when that click does not change the view.
+    """
+    title = target.get("title") or ""
+    kind, active, tab_hwnd, texts = _view_kind(target)
     if kind == "schematic":
         return target, None
+    if not auto_switch:
+        if kind == "notes":
+            return None, {
+                "status": "wrong_tab",
+                "error": "Proteus is on the Project Notes tab. Simulation keys need Schematic Capture.",
+                "active_tab": active,
+                "target_window": title,
+            }
+        return target, None
+    switched = False
     if tab_hwnd:
         for index, text in enumerate(texts):
             if _tab_kind(text) != "schematic":
                 continue
             _click_tab(tab_hwnd, index)
-            time.sleep(0.4)
-            texts, current = _tab_texts(tab_hwnd)
-            if 0 <= current < len(texts) and _tab_kind(texts[current]) == "schematic":
-                switched = dict(target)
-                switched["title"] = texts[current]
-                switched["foreground"] = force_foreground(target["hwnd"])
-                return switched, None
-            if 0 <= current < len(texts):
-                active = texts[current]
+            switched = True
             break
+    if not switched:
+        switched = _click_schematic_child(target["hwnd"])
+    if switched:
+        time.sleep(0.4)
+        kind, active, _tab_hwnd, _texts = _view_kind(target)
+        if kind == "schematic":
+            updated = dict(target)
+            updated["title"] = active
+            updated["foreground"] = force_foreground(target["hwnd"])
+            return updated, None
     if kind == "notes" or _tab_kind(active) == "notes":
         return None, {
             "status": "wrong_tab",
@@ -669,22 +823,33 @@ def _ensure_schematic_capture(target):
     return target, None
 
 
-def _prepare(tool_label, require_schematic=False):
+def _prepare(tool_label, require_schematic=False, auto_switch=True):
     if not IS_WINDOWS:
         return None, {"error": "Only supported on Windows."}
     target = focus_proteus()
     if not target:
         return None, {"error": "Proteus is not running or no active window found."}
     if require_schematic:
-        target, tab_err = _ensure_schematic_capture(target)
+        target, tab_err = _ensure_schematic_capture(target, auto_switch=auto_switch)
         if tab_err:
             return None, tab_err
     return target, None
 
 
-def tool_proteus_start_sim(_args):
+def _flag(args, name, default=False):
+    if not isinstance(args, dict) or name not in args or args.get(name) is None:
+        return default
+    value = args.get(name)
+    if isinstance(value, str):
+        return value.strip().lower() not in ("0", "false", "no", "off")
+    return bool(value)
+
+
+def tool_proteus_start_sim(args):
     """Start or resume interactive circuit simulation (sends F12)."""
-    target, err = _prepare("start", require_schematic=True)
+    if not isinstance(args, dict):
+        args = {}
+    target, err = _prepare("start", require_schematic=True, auto_switch=_flag(args, "auto_switch", True))
     if err:
         return err
     before = _sim_snapshot(target)
@@ -1105,25 +1270,55 @@ def tool_proteus_read_messages(args):
 
 
 _SIM_CLOCK = re.compile(
-    r"(?:ANIMATING|PAUSED)\s*:\s*.*?(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)",
+    r"(?:ANIMATING|PAUSED)\s*:\s*(.{0,48})",
     re.I,
 )
+_CLOCK_NUMBERS = re.compile(r"(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)")
+_OCR_DIGIT = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "S": "5", "B": "8"})
+
+
+def _normalize_clock_text(text):
+    """Pull the clock field and repair O/0 and spaces that Windows OCR inserts."""
+    if not text:
+        return ""
+    match = _SIM_CLOCK.search(text)
+    chunk = match.group(1) if match else text
+    chunk = re.split(r"\(?\s*CPU", chunk, maxsplit=1, flags=re.I)[0]
+    chunk = chunk.translate(_OCR_DIGIT)
+    chunk = re.sub(r"(?<=[\d:])\s+(?=[\d:.])", "", chunk)
+    return chunk
 
 
 def _elapsed_seconds(status_bar):
     """Seconds from the hh:mm:ss clock after ANIMATING: or PAUSED:.
 
-    CPU load and cursor coordinates are not the simulation time.
+    CPU load and cursor coordinates are not the simulation time. OCR may read
+    zeros as the letter O and may insert spaces inside the clock.
     """
     if not status_bar:
         return None
-    match = _SIM_CLOCK.search(status_bar)
-    if not match:
-        return None
-    hours = int(match.group(1))
-    minutes = int(match.group(2))
-    seconds = float(match.group(3))
-    return hours * 3600 + minutes * 60 + seconds
+    for candidate in (status_bar, _normalize_clock_text(status_bar)):
+        match = _CLOCK_NUMBERS.search(candidate or "")
+        if not match:
+            continue
+        hours = int(match.group(1))
+        minutes = int(match.group(2))
+        seconds = float(match.group(3))
+        if minutes > 59:
+            continue
+        return hours * 3600 + minutes * 60 + seconds
+    return None
+
+
+def run_for_elapsed(ocr_seconds, wall_seconds, target_seconds):
+    """Prefer the status-bar clock. Use wall time only when the clock cannot be read."""
+    if ocr_seconds is not None:
+        if ocr_seconds >= target_seconds:
+            return ocr_seconds, "ocr"
+        return None, None
+    if wall_seconds >= target_seconds:
+        return wall_seconds, "wall_clock"
+    return None, None
 
 
 def tool_proteus_run_for(args):
@@ -1145,21 +1340,29 @@ def tool_proteus_run_for(args):
     if started.get("error") or started.get("state_after") != "running":
         return {"status": "run_not_confirmed", "start": started}
     deadline = time.time() + timeout
+    wall_started = time.time()
     last = None
     while time.time() < deadline:
         target = focus_proteus()
         if not target:
             return {"status": "proteus_disappeared", "start": started, "last": last}
         last = read_sim_state(target["hwnd"])
-        elapsed = _elapsed_seconds(last.get("status_bar"))
-        if last["state"] == "running" and elapsed is not None and elapsed >= seconds:
+        ocr_elapsed = _elapsed_seconds(last.get("status_bar"))
+        if ocr_elapsed is None and last.get("state") in ("running", "paused", "unknown"):
+            clock_text = ocr_clock_field(target["hwnd"])
+            ocr_elapsed = _elapsed_seconds(clock_text)
+            if ocr_elapsed is not None:
+                last["status_bar"] = clock_text
+        elapsed, source = run_for_elapsed(ocr_elapsed, time.time() - wall_started, seconds)
+        if source:
             paused = tool_proteus_pause_sim({})
             return {
                 "status": "ran_and_paused",
                 "elapsed_seconds": elapsed,
+                "elapsed_source": source,
                 "start": started,
                 "pause": paused,
-                "status_bar": last["status_bar"],
+                "status_bar": last.get("status_bar"),
             }
         time.sleep(0.25)
     return {"status": "timed_out", "start": started, "status_bar": None if not last else last.get("status_bar")}
@@ -1177,28 +1380,45 @@ def tool_proteus_screenshot(args):
     rect = wintypes.RECT()
     user32.GetWindowRect(target["hwnd"], ctypes.byref(rect))
     output = args.get("output_path") or os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_window.png")
-    try:
-        completed = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
-             "-L", str(rect.left), "-T", str(rect.top), "-R", str(rect.right), "-B", str(rect.bottom),
-             "-Out", output],
-            capture_output=True, text=True, timeout=30,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except Exception as exc:
-        return {"error": f"screenshot failed: {exc}"}
-    if completed.returncode != 0 or not os.path.exists(output):
+    code, ocr_text, err_text = _run_ocr_script(rect.left, rect.top, rect.right, rect.bottom, output)
+    if code != 0 or not os.path.exists(output):
         return {
             "error": "screenshot helper failed",
-            "returncode": completed.returncode,
-            "stderr": (completed.stderr or "")[:2000],
+            "returncode": code,
+            "stderr": err_text[:2000],
         }
     return {
         "status": "saved",
         "output_path": output,
-        "ocr_text": completed.stdout.strip(),
+        "ocr_text": ocr_text,
         "target_window": target["title"],
         "foreground": bool(target.get("foreground")),
+    }
+
+
+def _kill_process_tree(pid):
+    """Stop PROSPICE and any child processes it spawned."""
+    if not pid:
+        return
+    if IS_WINDOWS:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True)
+        return
+    try:
+        os.kill(pid, 15)
+    except OSError:
+        pass
+
+
+def prospice_timeout_payload(timeout, stdout, stderr):
+    text = _output_text(stdout)
+    err = _output_text(stderr)
+    return {
+        "status": "prospice_timeout",
+        "timeout_seconds": timeout,
+        "stdout": text[-8000:],
+        "stderr": err[-4000:],
+        "log_tail": text[-2000:],
+        "killed": True,
     }
 
 
@@ -1231,15 +1451,27 @@ def tool_proteus_run_prospice(args):
 
     before = _directory_snapshot(str(p.parent))
     cmd = [prospice, str(p)]
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", env=env,
+    )
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        return {
-            "status": "prospice_timeout",
-            "timeout_seconds": timeout,
-            "stdout": (exc.stdout or "")[:8000],
-            "stderr": (exc.stderr or "")[:4000],
-        }
+        _kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        return prospice_timeout_payload(timeout, exc.stdout, exc.stderr)
+    result_stdout = stdout or ""
+    result_stderr = stderr or ""
+    class _Result:
+        def __init__(self, code, out, err):
+            self.returncode = code
+            self.stdout = out
+            self.stderr = err
+    result = _Result(proc.returncode, result_stdout, result_stderr)
     log = classify_prospice_log(result.stdout or "")
     status = "prospice_finished" if result.returncode == 0 and not log["errors"] and not log["fatal"] else "prospice_failed"
     new_files = _new_files(before, str(p.parent), ignore={str(p)})
@@ -1280,6 +1512,10 @@ TOOLS = [
                 "project_path": {
                     "type": "string",
                     "description": "Absolute or relative path to .pdsprj project file. Leave blank to open blank Proteus."
+                },
+                "dismiss_dialogs": {
+                    "type": "boolean",
+                    "description": "When true, click No on a known Labcenter report dialog. Never ticks Don't ask again. Default false."
                 }
             },
             "required": []
@@ -1288,10 +1524,15 @@ TOOLS = [
     },
     {
         "name": "proteus_start_sim",
-        "description": "Start or resume interactive simulation in the active Proteus schematic window (F12).",
+        "description": "Start or resume interactive simulation in the Schematic Capture tab (F12). auto_switch selects that tab first (default true). Returns wrong_tab if Project Notes stays active.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "auto_switch": {
+                    "type": "boolean",
+                    "description": "Select the Schematic Capture tab before sending F12. Default true."
+                }
+            },
             "required": []
         },
         "handler": tool_proteus_start_sim,
@@ -1484,7 +1725,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.3"
+                    "version": "1.0.4"
                 }
             }
         })
