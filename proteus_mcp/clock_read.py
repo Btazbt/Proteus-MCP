@@ -13,8 +13,16 @@ _CURSOR = re.compile(
     re.I,
 )
 _CURSOR_Y = re.compile(r"(?:\|\s*)?y\s*:\s*\|?\s*[+-]?\d+(?:\.\d+)?", re.I)
-# A coordinate label left behind after the number is dropped, such as a trailing "y:".
-_STRAY_AXIS = re.compile(r"(?:\s*\|\s*)?(?:\b[xy]\s*:\s*(?:\|\s*)?)+$", re.I)
+def _drop_stray_axis(part):
+    """Drop a leftover 'x:' or 'y:' that has no coordinate after it."""
+    text = part.strip()
+    lower = text.lower()
+    if lower in {"x:", "y:"}:
+        return ""
+    for suffix in (" y:", " x:"):
+        if lower.endswith(suffix):
+            return text[: -len(suffix)].rstrip()
+    return text
 # Pause-key delay seen on Proteus 8.16 when no sim clock is available.
 # The wall fallback pauses this early so the sim does not run on for another second.
 WALL_LEAD_S = 0.6
@@ -53,11 +61,12 @@ def strip_cursor_fields(text):
         return text
     cleaned = _CURSOR.sub(" ", text)
     cleaned = _CURSOR_Y.sub(" ", cleaned)
-    cleaned = _STRAY_AXIS.sub("", cleaned)
-    cleaned = re.sub(r"(?:\s*\|\s*){2,}", " | ", cleaned)
-    cleaned = re.sub(r"(?:\s*\|\s*)+$", "", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned)
-    return cleaned.strip(" |")
+    parts = []
+    for part in cleaned.split("|"):
+        part = _drop_stray_axis(part)
+        if part:
+            parts.append(part)
+    return " | ".join(parts)
 
 
 def _clock_seconds(hours, minutes, seconds, frac=""):
