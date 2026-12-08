@@ -1,0 +1,2 @@
+# The MCP server depends only on the Python standard library.
+# This manifest exists so Dependabot can track the pip ecosystem.

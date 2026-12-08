@@ -1,414 +1,205 @@
-> **Continuation.** This repository is a maintained copy of the MIT-licensed npm package [@shfylqlby/proteus-mcp](https://www.npmjs.com/package/@shfylqlby/proteus-mcp) version 1.0.0. The original GitHub repository (`shfylqlby/Proteus-MCP`) no longer exists, so this tree was unpacked from the published npm tarball (integrity `sha512-3KNodD5e+v0TE87i7OHZiP2uzyODH9jKh19L6IaLzszh0Y5LOkq2rWv4bgwlQ3sCr04470FI0av9ob/AIfw05Q==`). Copyright and the MIT license remain with Shofiyul Qalby. The commit tagged `v1.0.0-upstream` is that import.
-
 # Proteus-MCP
 
-**Model Context Protocol (MCP) server for Proteus 8 Professional EDA.**
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Btazbt/Proteus-MCP/badge)](https://scorecard.dev/viewer/?uri=github.com/Btazbt/Proteus-MCP)
 
-Lets any MCP-capable AI agent — Claude Code, OpenCode, Cline, Cursor, Antigravity, Codex, Hermes — inspect `.pdsprj` projects, launch schematics, drive interactive simulation (F12 / Shift+F12 / Pause), search bundled sample circuits, and run batch SPICE netlists via `PROSPICE.EXE`.
+MCP server that lets AI assistants drive Labcenter Proteus 8 on Windows: launch projects, run interactive VSM simulation, inspect `.pdsprj` files, and run ProSPICE.
 
-No official Proteus API exists. This server automates the real application: it auto-detects the install through the Windows Registry, enumerates Proteus windows by process, sends Win32 virtual-key events, and reads `.pdsprj` files (ZIP archives) directly.
+The server speaks stdio JSON-RPC (MCP). It finds the Proteus install, focuses the schematic window, and sends the same keyboard shortcuts the VSM manual documents. There is no official Proteus API.
 
----
+## Provenance
 
-## Features
+This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](https://www.npmjs.com/package/@shfylqlby/proteus-mcp) version 1.0.0. The original GitHub repository (`shfylqlby/Proteus-MCP`) is gone, so the tree was unpacked from the published npm tarball.
 
-| Tool | What it does |
-|------|--------------|
-| `proteus_status` | Installed? running? active windows + PIDs |
-| `proteus_launch` | Open Proteus, optionally load a `.pdsprj` |
-| `proteus_start_sim` | Start / resume simulation (`F12`) |
-| `proteus_stop_sim` | Stop simulation (`Shift+F12`) |
-| `proteus_pause_sim` | Pause / unpause (`Pause`) |
-| `proteus_inspect_project` | Read `.pdsprj` internals (XML, DSN, files) without the GUI |
-| `proteus_list_samples` | Search installed sample projects |
-| `proteus_close` | Graceful close (`WM_CLOSE`) or force kill |
-| `proteus_run_prospice` | Batch SPICE on an `.sdf` netlist |
+| | |
+| --- | --- |
+| Upstream package | `@shfylqlby/proteus-mcp@1.0.0` |
+| Tarball integrity | `sha512-3KNodD5e+v0TE87i7OHZiP2uzyODH9jKh19L6IaLzszh0Y5LOkq2rWv4bgwlQ3sCr04470FI0av9ob/AIfw05Q==` |
+| Import tag | [`v1.0.0-upstream`](https://github.com/Btazbt/Proteus-MCP/tree/v1.0.0-upstream) |
+| Original author | shfylqlby |
+| Maintainer | Brian C Thompson (@Btazbt) |
+| License | MIT ([LICENSE](LICENSE)) |
 
-**Highlights**
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.3 is the maintained line in this repository.
 
-- Standard-library runtime: no Python dependency is required.
-- Auto-detects Proteus via registry (`HKLM\SOFTWARE\WOW6432Node\Labcenter Electronics\Proteus 8 Professional`), then falls back to standard install paths.
-- Override with env vars `PROTEUS_HOME`, `PROTEUS_BIN`, `PROTEUS_DATA`.
-- Pure stdio JSON-RPC 2.0 — works with every MCP client.
-- Ships an agent **skill** (`skills/proteus-mcp/SKILL.md`) so agents know when and how to call the tools.
-
----
+Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz). The Python reader in this repository is separate from that project.
 
 ## Requirements
 
-- **Windows** (Proteus 8 is Windows-only). Non-Windows hosts can still run the server for `proteus_inspect_project` / `proteus_list_samples` if paths are provided, but launch/simulation are Windows-only.
-- **Python 3.8+**
-- **Proteus 8 Professional** installed (tested on 8.13–8.15).
+- Windows, with an interactive desktop session (Proteus 8 is a Windows GUI application).
+- Proteus 8.x. Simulation control was tested on Proteus 8.16 SP3.
+- Python 3.12.
+- Node.js 18 or newer, when you use the npm launcher.
 
----
+`proteus_inspect_project` only reads the project zip, so that tool runs on any host that has the file.
 
 ## Install
 
-### PyPI
+The server uses the Python standard library. `requirements.txt` lists no third-party packages; Dependabot watches that file.
 
-After `proteus-mcp` is published to PyPI:
-
-```powershell
-pip install proteus-mcp
-```
-
-Then configure clients with `proteus-mcp`, or use the isolated runner:
+### Virtual environment
 
 ```powershell
-uvx proteus-mcp
-```
-
-PyPI package is not a Proteus installer. It installs the MCP server. Proteus 8 Professional must already exist on the Windows machine.
-
-### From GitHub
-
-```powershell
-git clone https://github.com/shfylqlby/Proteus-MCP.git
+git clone https://github.com/Btazbt/Proteus-MCP.git
 cd Proteus-MCP
-pip install .
-```
-
-This installs the `proteus-mcp` console command. Verify:
-
-```powershell
-proteus-mcp --help    # not required; the server speaks stdio, not CLI flags
-python -c "import proteus_mcp; print(proteus_mcp.__version__)"
-```
-
-You can also run it without installing, straight from a clone:
-
-```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
 python -m proteus_mcp
 ```
 
-> `python -m proteus_mcp` runs the stdio server and waits for JSON-RPC input. It is normal for it to appear to "hang" — that is the protocol loop.
+The process waits on stdin. That is the MCP loop.
 
-### npm / npx
+Point clients at the virtualenv interpreter and set the working directory to the clone so `python -m proteus_mcp` can import the package.
 
-The npm package is a thin launcher. It downloads the package through npm, finds `python` or `python3`, then starts the bundled Python MCP server. npm does not bundle Python or Proteus.
+### npm launcher
 
-```powershell
-npx -y @shfylqlby/proteus-mcp
-```
-
-For permanent install:
+`package.json` exposes a `proteus-mcp` command. The launcher finds Python, sets `PYTHONPATH` to the package root, and runs the module.
 
 ```powershell
-npm install -g @shfylqlby/proteus-mcp
+npm install -g .
 proteus-mcp
 ```
 
-The npm package is scoped as `@shfylqlby/proteus-mcp` because the unscoped `proteus-mcp` name is already owned by an unrelated npm package. It does not remove the Windows-only Proteus requirement.
+The package still published on npm as `@shfylqlby/proteus-mcp@1.0.0` is the upstream snapshot tagged `v1.0.0-upstream`. Install from this repository to get 1.0.1.
 
----
+### Install path overrides
 
-## Configure by harness
+The server looks up Proteus in this order:
 
-Every client below just needs to launch the same stdio command. Pick one form:
+1. `PROTEUS_HOME` or `PROTEUS_BIN`
+2. The Windows registry (`HKLM` 32-bit view, then native `HKLM`, then `HKCU`) under `Labcenter Electronics\Proteus 8 Professional`
+3. The usual `C:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional` paths, including `Program Files` and `D:\` variants
 
-- Installed: `proteus-mcp`
-- Module: `python -m proteus_mcp`
-- Absolute script: `python C:\path\to\Proteus-MCP\proteus_mcp\server.py`
+Samples come from `PROTEUS_DATA`, then the registry `ProgramData` value, then `C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\SAMPLES`.
 
-### Claude Code
+## MCP client configuration
 
-```powershell
-claude mcp add proteus -- python -m proteus_mcp
-```
-
-With PyPI installed:
-
-```powershell
-claude mcp add proteus -- proteus-mcp
-```
-
-With npm:
-
-```powershell
-claude mcp add proteus -- npx -y @shfylqlby/proteus-mcp
-```
-
-Or project/user scope with JSON (`~/.claude.json` → `mcpServers`):
-
-```json
-{
-  "mcpServers": {
-    "proteus": {
-      "type": "stdio",
-      "command": "python",
-      "args": ["-m", "proteus_mcp"]
-    }
-  }
-}
-```
-
-Verify inside Claude Code: `/mcp` → `proteus` should be connected.
+Use the same stdio command in any MCP client. Two shapes are below: the virtualenv interpreter, and the npm launcher after `npm install -g .`.
 
 ### Claude Desktop
 
-Edit `%APPDATA%\Claude\claude_desktop_config.json`:
+`%APPDATA%\Claude\claude_desktop_config.json`:
 
 ```json
 {
   "mcpServers": {
     "proteus": {
-      "command": "python",
-      "args": ["-m", "proteus_mcp"]
-    }
-  }
-}
-```
-
-Restart Claude Desktop fully (tray → Quit, then relaunch).
-
-This repository also contains a Claude Code plugin manifest at `.claude-plugin/plugin.json` and MCP config at `.mcp.json`. Install from GitHub in Claude Code:
-
-```text
-/plugin marketplace add shfylqlby/Proteus-MCP
-/plugin install proteus-mcp
-```
-
-If your Claude Code version does not support repository marketplace installation, clone the repository and run `/plugin install` from the local plugin directory, or use the direct `claude mcp add` command above.
-
-### OpenCode
-
-`~/.config/opencode/opencode.json` (or project `opencode.json`):
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "proteus": {
-      "type": "local",
-      "command": ["python", "-m", "proteus_mcp"],
-      "enabled": true
-    }
-  }
-}
-```
-
-Using npm instead:
-
-```json
-{
-  "mcp": {
-    "proteus": {
-      "type": "local",
-      "command": ["npx", "-y", "@shfylqlby/proteus-mcp"],
-      "enabled": true
-    }
-  }
-}
-```
-
-### Cline (VS Code extension)
-
-Open the Cline panel → **MCP Servers** → **Configure MCP Servers** (edits `cline_mcp_settings.json`):
-
-```json
-{
-  "mcpServers": {
-    "proteus": {
-      "command": "python",
+      "command": "C:\\path\\to\\Proteus-MCP\\.venv\\Scripts\\python.exe",
       "args": ["-m", "proteus_mcp"],
-      "disabled": false,
-      "autoApprove": []
+      "cwd": "C:\\path\\to\\Proteus-MCP"
     }
   }
 }
 ```
+
+Quit Claude Desktop from the tray and start it again after saving.
 
 ### Cursor
 
-`%USERPROFILE%\.cursor\mcp.json` (global) or `.cursor/mcp.json` (project):
+Project `.cursor/mcp.json`, or the user MCP config:
 
 ```json
 {
   "mcpServers": {
     "proteus": {
-      "command": "python",
-      "args": ["-m", "proteus_mcp"]
+      "command": "C:\\path\\to\\Proteus-MCP\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "proteus_mcp"],
+      "cwd": "C:\\path\\to\\Proteus-MCP"
     }
   }
 }
 ```
 
-Then **Cursor Settings → MCP** → toggle `proteus` on.
-
-The repository includes `.cursor-plugin/plugin.json` for Cursor plugin packaging. Direct MCP config remains the most portable setup.
-
-### Antigravity (Google)
-
-Agent settings → **MCP Servers** → add a server with command `python`, args `["-m", "proteus_mcp"]`. Equivalent JSON where a config file is exposed:
+npm launcher, once `proteus-mcp` is on `PATH`:
 
 ```json
 {
   "mcpServers": {
     "proteus": {
-      "command": "python",
-      "args": ["-m", "proteus_mcp"]
+      "command": "proteus-mcp"
     }
   }
 }
 ```
 
-The repository includes `.antigravity-plugin/plugin.json` and `.antigravity-plugin/mcp_config.json`. Use `proteus-mcp` after PyPI install, or `npx -y proteus-mcp` when Node.js is preferred.
+Enable the server under Cursor Settings → MCP.
 
-### Codex (OpenAI CLI)
+An agent skill ships at [`skills/proteus-mcp/SKILL.md`](skills/proteus-mcp/SKILL.md).
 
-`~/.codex/config.toml`:
+## Tools
 
-```toml
-[mcp_servers.proteus]
-command = "python"
-args = ["-m", "proteus_mcp"]
-```
+Tool results are JSON objects. Failures use an `error` string.
 
-Verify: `codex mcp list` (or `/mcp` inside a Codex session).
+| Tool | Arguments | Returns |
+| --- | --- | --- |
+| `proteus_status` | none | `platform`, `platform_supported`, `installed`, `executable`, `prospice_cli`, `samples_dir`, `running`, `instances` (`hwnd`, `pid`, `title`) |
+| `proteus_launch` | `project_path` (optional string). Omit it to open a blank Proteus. | `status` (`launched` once a window is visible, otherwise `started`), `pid`, `project`, and `active_windows` when a window appears |
+| `proteus_start_sim` | none | `status` (`simulation_running` or `start_sent_not_verified`), `action` (`sent_F12`), `events_sent`, `foreground`, `state_before`, `state_after`, `status_bar`, `message_count`, `target_window` |
+| `proteus_pause_sim` | none | `status` (`simulation_running`, `simulation_paused`, `simulation_stopped`, or `pause_sent_unverified`), `action` (`sent_PAUSE`), and the same verification fields as start |
+| `proteus_stop_sim` | `no_fallback` (optional boolean). `true` skips the Stop-button click. | `status` is `already_stopped`, `simulation_stopped`, `stop_sent_unverified`, or `stop_failed_still_<state>`. Also `attempts`, `foreground`, `state_before`, `state_after`, `status_bar`, `message_count`, `target_window`. `already_stopped` returns the window and the status bar from before the chord. |
+| `proteus_inspect_project` | `project_path` (required string) | `file_path`, `is_valid_proteus_project`, `entries`, `files` (`filename`, `file_size`, `compress_size`), `project_xml` |
+| `proteus_list_samples` | `query` (optional string, matched case-insensitively against the path) | `total`, `samples` (at most 50 items: `name`, `relative_path`, `full_path`, `category`) |
+| `proteus_close` | `force` (optional boolean, default `false`) | `close_sent` with `pids`, or `force_killed` with `target` `PDS.EXE` when `force` is true |
+| `proteus_run_prospice` | `sdf_path` (required), `timeout_seconds` (optional, default 30) | `status` `prospice_finished`, `prospice_failed`, or `prospice_timeout`; `returncode`, truncated `stdout`/`stderr`, and `messages` split into info, warnings, errors, fatal |
+| `proteus_read_project` | `project_path` (required) | sheets, components (ref, value, device, package, pins), nets, BOM, firmware paths, warnings. Does not launch Proteus |
+| `proteus_wait_sim` | `state` (`running`, `paused`, or `stopped`), `timeout_seconds` (optional, default 10) | `matched` or `timed_out`, plus the status-bar fields. Does not send keys |
+| `proteus_read_messages` | none | status-bar text, animation state, and the OCR message count. Does not send keys |
+| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool, waits until the status-bar time reaches `seconds`, then pauses with the Pause tool |
+| `proteus_screenshot` | `output_path` (optional PNG path) | `saved` and the PNG path, plus the OCR text of that capture |
 
-### Hermes Agent
+`proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.
 
-Two pieces: the MCP server **and** the skill.
+`proteus_launch` returns `launched` when a window belongs to the new process, and `started_window_not_seen` when it does not.
 
-1. **MCP server** — add to `%LOCALAPPDATA%\hermes\config.yaml`:
+Stopped simulation text is `VSM debugging session has ended.` Other unrecognized status-bar text stays `unknown`.
 
-```yaml
-mcp_servers:
-  proteus:
-    command: python
-    args: ["-m", "proteus_mcp"]
-```
+`state_before` and `state_after` are `running`, `paused`, `stopped`, or `unknown`.
 
-Tools appear as `mcp_proteus_proteus_status`, etc.
+## Keyboard and status
 
-2. **Skill** — copy the bundled skill into the Hermes skills dir:
+Labcenter's VSM manual: **PAUSE pauses, SHIFT+PAUSE stops**.
 
-```powershell
-Copy-Item -Recurse .\skills\proteus-mcp "$env:LOCALAPPDATA\hermes\skills\proteus-mcp"
-```
+| Key | Effect | Status bar | Reported state |
+| --- | --- | --- | --- |
+| F12 | Start or resume | `ANIMATING: <time>` | `running` |
+| Pause | Pause while running. F12 resumes a paused simulation | `PAUSED: <time>` or `ANIMATING: <time>` | `paused` or `running` |
+| Shift+Pause | Stop while running. A paused simulation is stopped with the Stop button | `VSM debugging session has ended.` | `stopped` |
 
-Hermes discovers `SKILL.md` + `skill-card.md` automatically. To make plain `python` resolvable inside Hermes, either use an absolute Python path in `command`, or add its `Scripts` dir to `mcp_servers.proteus.env.PATH`.
+Chords are sent with `SendInput` and scan codes. The server attaches to the Proteus UI thread (`AttachThreadInput`) before it brings the schematic forward, so the keys land in Proteus.
 
-Using npm:
+If Shift+Pause leaves a running simulation going, `proteus_stop_sim` clicks the Stop button on the Animation toolbar (Run, Advance, Pause, Stop). A paused simulation is stopped with that button first. The status clock is `hh:mm:ss` after `ANIMATING:` or `PAUSED:`. Simulation keys require the Schematic Capture tab; Project Notes returns `wrong_tab`.
 
-```yaml
-mcp_servers:
-  proteus:
-    command: npx
-    args: ["-y", "@shfylqlby/proteus-mcp"]
-```
+The status bar is custom-drawn. [`proteus_mcp/ocr_region.ps1`](proteus_mcp/ocr_region.ps1) captures that rectangle, scales it up, and reads it with Windows.Media.Ocr. The server looks for the script beside `server.py`, then in the older location three directories above `server.py`. `ANIMATING` means running, `PAUSED` means paused, and any other recognized text means stopped. A leading `N Message` count is returned as `message_count`. Empty text, or a missing helper, yields `unknown`, and the tool status stays unverified (`start_sent_not_verified`, `pause_sent_unverified`, or `stop_sent_unverified`).
 
----
-
-## Usage
-
-Talk to your agent in natural language; it maps to tools:
-
-- "cek status proteus" → `proteus_status`
-- "buka C:\labs\counter.pdsprj" → `proteus_launch`
-- "jalanin simulasinya" → `proteus_start_sim`
-- "pause" → `proteus_pause_sim`
-- "stop simulasinya" → `proteus_stop_sim`
-- "cari sample arduino" → `proteus_list_samples(query="arduino")`
-- "isi file project ini apa aja" → `proteus_inspect_project`
-- "tutup proteus" → `proteus_close`
-
-### Call tools directly (sanity check)
-
-```python
-import json, subprocess, sys
-
-p = subprocess.Popen([sys.executable, "-m", "proteus_mcp"],
-                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-
-def rpc(obj):
-    p.stdin.write(json.dumps(obj) + "\n"); p.stdin.flush()
-    return json.loads(p.stdout.readline())
-
-rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-print(rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-           "params": {"name": "proteus_status", "arguments": {}}})["result"]["content"][0]["text"])
-p.terminate()
-```
-
----
-
-## Path detection & overrides
-
-Resolution order for the install dir:
-
-1. `PROTEUS_HOME` / `PROTEUS_BIN` env var
-2. Windows Registry (`HKLM` 32-bit view → `HKLM` native → `HKCU`)
-3. Standard paths: `C:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional`, plus `C:\Program Files\...` and `D:\...` variants
-
-Samples dir: `PROTEUS_DATA` env var → registry `ProgramData` → `C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\SAMPLES`.
-
-Example override:
-
-```powershell
-$env:PROTEUS_HOME = "D:\Labcenter Electronics\Proteus 8 Professional"
-```
-
----
+On Proteus 8.16 SP3 the sequence was checked against the on-screen status bar: start → `ANIMATING`, pause → `PAUSED`, resume → `ANIMATING`, stop → `VSM debugging session has ended.`, close OK.
 
 ## Troubleshooting
 
-| Symptom | Fix |
-|---------|-----|
-| `installed: false` | Set `PROTEUS_HOME`; confirm `BIN\PDS.EXE` exists. |
-| `Proteus is not running` on sim tools | Launch a schematic first; sim keys need an open capture window. |
-| Simulation starts then stops instantly | Circuit has errors — check Proteus simulation log. |
-| Tools missing in the agent | Re-check the MCP entry, restart the client, confirm `python -m proteus_mcp` starts. |
-| `python` not found inside a client | Use absolute interpreter path in the `command` field. |
+**Focus.** These shortcuts affect the foreground window. The server calls `AttachThreadInput` and `SetForegroundWindow`. When `foreground` is false, or the status is an unverified value, click the Proteus schematic once so Windows accepts the focus change, then call the tool again and leave that window in front until it returns. Proteus has to be open in the interactive desktop session.
 
----
-
-## Development
+**PowerShell quoting.** Inline JSON in PowerShell breaks on quotes. Write the request to a file and pipe the file. `[System.IO.File]::WriteAllText` writes UTF-8 without a BOM; a BOM in front of the JSON line makes the parser reject it.
 
 ```powershell
-git clone https://github.com/shfylqlby/Proteus-MCP.git
-cd Proteus-MCP
-pip install -e .
-python -m unittest discover -s tests -v
-npm pack --dry-run
-node bin/index.js
+$json = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"proteus_launch","arguments":{"project_path":"C:\\labs\\counter.pdsprj"}}}'
+[System.IO.File]::WriteAllText("$pwd\call.json", $json)
+Get-Content -Raw .\call.json | python -m proteus_mcp
 ```
 
-### Publishing
+**Proteus not found.** Set `PROTEUS_HOME` to the folder that contains `BIN\PDS.EXE`. Set `PROTEUS_DATA` when the sample library lives somewhere else.
 
-PyPI publishing is configured in `.github/workflows/publish-pypi.yml`. Create a GitHub Release; Trusted Publishing uploads the wheel and source archive. Configure the PyPI project publisher first:
+**OCR helper missing.** Keep `ocr_region.ps1` next to `proteus_mcp/server.py`. The npm package `files` list includes `proteus_mcp/*.ps1`, so a pack of this repository ships the helper.
 
-- Owner: `shfylqlby`
-- Repository: `Proteus-MCP`
-- Workflow: `publish-pypi.yml`
-- Environment: `pypi`
+## Changelog
 
-Publish npm from a machine authenticated to npm:
+See [CHANGELOG.md](CHANGELOG.md).
 
-```powershell
-npm login
-npm publish --access public
-```
+## Security
 
-The PyPI name `proteus-mcp` is available. npm uses `@shfylqlby/proteus-mcp` because unscoped `proteus-mcp` is already owned by another package.
-
-Layout:
-
-```
-proteus_mcp/
-  __init__.py      # version
-  __main__.py      # python -m proteus_mcp
-  server.py        # stdio JSON-RPC server + tool handlers
-skills/
-  proteus-mcp/
-    SKILL.md       # agent skill (Hermes / generic)
-    skill-card.md  # Hermes skill card
-tests/
-  test_server.py   # protocol + tool tests
-```
-
----
+See [SECURITY.md](SECURITY.md). Report vulnerabilities through the Security tab → Report a vulnerability.
 
 ## License
 
-MIT © 2026 Shofiyul Qalby
+MIT. Copyright (c) 2026 Shofiyul Qalby. Copyright (c) 2026 Brian C Thompson. See [LICENSE](LICENSE).
+
+The `.pdsprj` record layout used by `proteus_read_project` is credited to Fretzzz, Copyright (c) 2026 Fretzzz, MIT, https://github.com/Fretzzz/proteus-mcp.
+
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby.

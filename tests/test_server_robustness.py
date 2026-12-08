@@ -1,0 +1,94 @@
+"""Checks that do not need Windows or Proteus."""
+
+import json
+import os
+import unittest
+
+from proteus_mcp.server import (
+    _elapsed_seconds,
+    choose_models_dir,
+    classify_prospice_log,
+    classify_status_bar,
+    coerce_tool_args,
+    pause_plan,
+    status_bar_left,
+    stop_clicks_first,
+    tool_proteus_read_project,
+    tool_proteus_run_for,
+    tool_proteus_wait_sim,
+)
+
+
+class StatusAndArgsTests(unittest.TestCase):
+    def test_status_phrases(self):
+        self.assertEqual(classify_status_bar("ANIMATING: 1.2s")[0], "running")
+        self.assertEqual(classify_status_bar("PAUSED: 1.2s")[0], "paused")
+        self.assertEqual(classify_status_bar("VSM debugging session has ended.")[0], "stopped")
+        self.assertEqual(classify_status_bar("3 Messages | READY")[0], "unknown")
+        self.assertEqual(classify_status_bar("3 Messages | READY")[1], 3)
+        self.assertEqual(classify_status_bar("")[0], "unknown")
+        self.assertEqual(classify_status_bar(None), ("unknown", None))
+
+    def test_json_argument_string_and_bom(self):
+        self.assertEqual(coerce_tool_args('\ufeff{"project_path": "a.pdsprj"}'), {"project_path": "a.pdsprj"})
+        self.assertEqual(coerce_tool_args({}), {})
+        with self.assertRaises(json.JSONDecodeError):
+            coerce_tool_args('{"project_path": C:\\labs}')
+
+    def test_prospice_log_classes(self):
+        log = classify_prospice_log("#I: ok\n#W: check\n#E: missing model\n#F: abort\n#X: access violation\n")
+        self.assertEqual(log["errors"], ["missing model"])
+        self.assertEqual(log["fatal"], ["abort", "access violation"])
+
+    def test_elapsed_uses_the_sim_clock_only(self):
+        noisy = "ANIMATING: (CPU load 10%) | -6100.0 y: | +4100.0"
+        self.assertIsNone(_elapsed_seconds(noisy))
+        self.assertAlmostEqual(_elapsed_seconds("ANIMATING: 00:00:01.65 (CPU load 10%)"), 1.65)
+        self.assertAlmostEqual(_elapsed_seconds("PAUSED: 00:00:02.00"), 2.0)
+        self.assertLess(_elapsed_seconds("ANIMATING: 00:00:01.65"), 2)
+
+    def test_status_crop_starts_at_the_toolbar_not_the_band(self):
+        band = (194, 700, 440, 724)
+        toolbar = (194, 700, 346, 724)
+        self.assertEqual(status_bar_left(band, [toolbar]), 350)
+        self.assertEqual(status_bar_left(band, []), 350)
+
+    def test_pause_resumes_with_f12_and_paused_stop_clicks_first(self):
+        self.assertEqual(pause_plan("paused")["vk"], "F12")
+        self.assertEqual(pause_plan("paused")["success"], "resumed")
+        self.assertEqual(pause_plan("running")["vk"], "PAUSE")
+        self.assertTrue(stop_clicks_first("paused"))
+        self.assertFalse(stop_clicks_first("running"))
+        self.assertFalse(stop_clicks_first("paused", no_fallback=True))
+
+    def test_models_prefer_programdata(self):
+        program = r"C:\ProgramData\Labcenter Electronics\Proteus 8 Professional"
+        install = r"C:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional"
+        program_models = os.path.join(program, "MODELS")
+        install_models = os.path.join(install, "DATA", "MODELS")
+        present = {program_models, install_models}
+        chosen = choose_models_dir(program, install, exists=present.__contains__)
+        self.assertEqual(chosen, program_models)
+        fallback = choose_models_dir("", install, exists=lambda path: path == install_models)
+        self.assertEqual(fallback, install_models)
+
+    def test_screenshot_script_saves_before_upscale(self):
+        with open("proteus_mcp/ocr_region.ps1", encoding="utf-8") as handle:
+            script = handle.read()
+        self.assertLess(script.index("$bmp.Save($Out"), script.index("$big.Save($ocrOut"))
+
+    def test_new_tools_reject_bad_args_without_windows(self):
+        self.assertIn("error", tool_proteus_wait_sim({"state": "sideways"}))
+        self.assertIn("error", tool_proteus_run_for({}))
+        self.assertIn("error", tool_proteus_read_project({}))
+
+    def test_start_pause_stop_chords_unchanged(self):
+        with open("proteus_mcp/server.py", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertIn("send_chord([], VK_F12)", source)
+        self.assertIn("send_chord([VK_LSHIFT], VK_PAUSE)", source)
+        self.assertIn("send_chord([], VK_PAUSE)", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

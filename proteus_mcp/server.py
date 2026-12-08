@@ -12,7 +12,13 @@ import time
 import zipfile
 import subprocess
 import platform
+import re
 from pathlib import Path
+
+try:
+    from proteus_mcp.project_read import read_project
+except ImportError:  # running server.py as a loose file
+    from project_read import read_project
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -42,10 +48,318 @@ if IS_WINDOWS:
     KEYEVENTF_KEYUP = 0x0002
     WM_CLOSE = 0x0010
     SW_RESTORE = 9
+
+    # --- patched 2026-12-07: SendInput structures ---
+    VK_LSHIFT = 0xA0
+    KEYEVENTF_EXTENDEDKEY = 0x0001
+    KEYEVENTF_SCANCODE = 0x0008
+    MAPVK_VK_TO_VSC = 0
+    INPUT_KEYBOARD = 1
+    INPUT_MOUSE = 0
+    MOUSEEVENTF_LEFTDOWN = 0x0002
+    MOUSEEVENTF_LEFTUP = 0x0004
+    WM_LBUTTONDOWN = 0x0201
+    WM_LBUTTONUP = 0x0202
+    MK_LBUTTON = 0x0001
+    SW_SHOW = 5
+    WM_GETTEXT = 0x000D
+    WM_GETTEXTLENGTH = 0x000E
+    SRCCOPY = 0x00CC0020
+
+    ULONG_PTR = ctypes.c_size_t
+
+    class MOUSEINPUT(ctypes.Structure):
+        _fields_ = [("dx", wintypes.LONG), ("dy", wintypes.LONG),
+                    ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
+                    ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR)]
+
+    class KEYBDINPUT(ctypes.Structure):
+        _fields_ = [("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
+                    ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
+                    ("dwExtraInfo", ULONG_PTR)]
+
+    class HARDWAREINPUT(ctypes.Structure):
+        _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD),
+                    ("wParamH", wintypes.WORD)]
+
+    class _INPUTUNION(ctypes.Union):
+        _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
+
+    class INPUT(ctypes.Structure):
+        _anonymous_ = ("u",)
+        _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
+
+    user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+    user32.SendInput.restype = wintypes.UINT
+    user32.MapVirtualKeyW.argtypes = [wintypes.UINT, wintypes.UINT]
+    user32.MapVirtualKeyW.restype = wintypes.UINT
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+    user32.AttachThreadInput.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.SendMessageW.restype = ctypes.c_ssize_t
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+    # Keys whose scan codes carry the E0 prefix (extended keys).
+    EXTENDED_VKS = {0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2C, 0x2D, 0x2E,
+                    0x5B, 0x5C, 0x5D, 0x6F, 0x90, 0xA3, 0xA5}
 else:
     user32 = None
     kernel32 = None
     WNDENUMPROC = None
+
+
+# ================= KEYSTROKE / FOCUS / SIM-STATE HELPERS (patched 2026-12-07) =================
+
+def _key_input(vk, keyup):
+    scan = user32.MapVirtualKeyW(vk, MAPVK_VK_TO_VSC)
+    flags = 0
+    if vk in EXTENDED_VKS:
+        flags |= KEYEVENTF_EXTENDEDKEY
+    if keyup:
+        flags |= KEYEVENTF_KEYUP
+    inp = INPUT()
+    inp.type = INPUT_KEYBOARD
+    if vk == VK_PAUSE:
+        # Pause/Break is the E1 1D 45 sequence; the virtual-key form is the reliable one.
+        inp.ki = KEYBDINPUT(VK_PAUSE, 0x45, flags, 0, 0)
+    else:
+        # Virtual-key event that also carries the real scan code (no KEYEVENTF_SCANCODE flag).
+        inp.ki = KEYBDINPUT(vk, scan, flags, 0, 0)
+    return inp
+
+
+def send_chord(modifiers, vk, delay=0.06):
+    """Press modifiers, press+release vk, release modifiers in reverse order. Returns events sent."""
+    seq = [_key_input(m, False) for m in modifiers]
+    seq.append(_key_input(vk, False))
+    seq.append(_key_input(vk, True))
+    seq += [_key_input(m, True) for m in reversed(modifiers)]
+    sent = 0
+    for ev in seq:
+        arr = (INPUT * 1)(ev)
+        sent += user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+        time.sleep(delay)
+    return sent, len(seq)
+
+
+def send_mouse_click(x, y):
+    """Real left click at screen coords (x, y) via SendInput (absolute, virtual-desktop aware)."""
+    vx = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+    vy = user32.GetSystemMetrics(77)
+    vw = user32.GetSystemMetrics(78) or user32.GetSystemMetrics(0)
+    vh = user32.GetSystemMetrics(79) or user32.GetSystemMetrics(1)
+    ax = int((x - vx) * 65535 / max(vw - 1, 1))
+    ay = int((y - vy) * 65535 / max(vh - 1, 1))
+    flags_base = 0x8000 | 0x4000  # ABSOLUTE | VIRTUALDESK
+    sent = 0
+    for fl in (0x0001, 0x0002, 0x0004):  # MOVE, LEFTDOWN, LEFTUP
+        inp = INPUT()
+        inp.type = INPUT_MOUSE
+        inp.mi = MOUSEINPUT(ax, ay, 0, flags_base | fl, 0, 0)
+        arr = (INPUT * 1)(inp)
+        sent += user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+        time.sleep(0.05)
+    return sent
+
+
+def force_foreground(hwnd):
+    """Bring hwnd to the foreground, using the AttachThreadInput trick to beat the foreground lock."""
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    if user32.GetForegroundWindow() == hwnd:
+        return True
+    cur = kernel32.GetCurrentThreadId()
+    fg = user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+    attached = []
+    for tid in (fg_tid, tgt_tid):
+        if tid and tid != cur and tid not in attached:
+            if user32.AttachThreadInput(cur, tid, True):
+                attached.append(tid)
+    try:
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+    finally:
+        for tid in attached:
+            user32.AttachThreadInput(cur, tid, False)
+    time.sleep(0.25)
+    return user32.GetForegroundWindow() == hwnd
+
+
+def _window_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
+def _window_text(hwnd):
+    n = user32.SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0)
+    buf = ctypes.create_unicode_buffer(int(n) + 2)
+    user32.SendMessageW(hwnd, WM_GETTEXT, int(n) + 1, ctypes.addressof(buf))
+    return buf.value
+
+
+def proteus_child_controls(main_hwnd):
+    """Visible child controls of the Proteus main window: list of dicts with hwnd, class, text, rect."""
+    out = []
+
+    def cb(h, _):
+        if user32.IsWindowVisible(h):
+            r = wintypes.RECT()
+            user32.GetWindowRect(h, ctypes.byref(r))
+            out.append({"hwnd": h, "class": _window_class(h), "text": _window_text(h),
+                        "rect": (r.left, r.top, r.right, r.bottom)})
+        return True
+
+    user32.EnumChildWindows(main_hwnd, WNDENUMPROC(cb), 0)
+    return out
+
+
+# Prefer the helper shipped beside this module. Fall back to the test-machine
+# layout, where ocr_region.ps1 sat three directories above server.py.
+_SERVER_DIR = os.path.dirname(os.path.abspath(__file__))
+_OCR_NEXT_TO_SERVER = os.path.join(_SERVER_DIR, "ocr_region.ps1")
+_OCR_LEGACY = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "ocr_region.ps1",
+)
+OCR_SCRIPT = _OCR_NEXT_TO_SERVER if os.path.exists(_OCR_NEXT_TO_SERVER) else _OCR_LEGACY
+
+
+def ocr_status_bar(main_hwnd):
+    """OCR the Proteus bottom status bar (message counter + animation state) with Windows OCR.
+
+    Returns the recognized text, or None if OCR is unavailable.
+    """
+    if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
+        return None
+    anim = find_animation_toolbar(main_hwnd)
+    r = wintypes.RECT()
+    user32.GetWindowRect(main_hwnd, ctypes.byref(r))
+    if anim:
+        toolbars = [
+            child["rect"] for child in proteus_child_controls(main_hwnd)
+            if child["class"] == "ToolbarWindow32"
+        ]
+        left = status_bar_left(anim["rect"], toolbars)
+        top = anim["rect"][1] - 4
+        bottom = anim["rect"][3] + 4
+    else:
+        left = r.left + 170
+        top = r.bottom - 36
+        bottom = r.bottom - 4
+    right = min(left + 620, r.right - 250)
+    out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_statusbar.png")
+    try:
+        res = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
+             "-L", str(left), "-T", str(top), "-R", str(right), "-B", str(bottom), "-Out", out],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception:
+        return None
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def read_sim_state(main_hwnd):
+    """Read the animation status from the Proteus status bar.
+
+    Proteus shows 'ANIMATING: <time>' while running, 'PAUSED: <time>' while paused, and neither
+    when stopped (after a stop it shows 'VSM debugging session has ended.'). The status bar is
+    custom-drawn, so its text is read with Windows OCR.
+
+    Returns dict: state = running | paused | stopped | unknown, the OCR text, message count.
+    """
+    text = ocr_status_bar(main_hwnd)
+    if text is None:
+        return {"state": "unknown", "status_bar": None, "message_count": None}
+    state, message_count = classify_status_bar(text)
+    return {"state": state, "status_bar": text, "message_count": message_count}
+
+
+def classify_status_bar(text):
+    """Map OCR text to running, paused, stopped, or unknown.
+
+    Stopped requires a positive phrase. Other text stays unknown so a misread
+    does not count as a successful stop. ANIMATING and PAUSED are unchanged.
+    """
+    if text is None:
+        return "unknown", None
+    up = text.upper()
+    if "ANIMATING" in up:
+        state = "running"
+    elif "PAUSED" in up:
+        state = "paused"
+    elif "SESSION HAS ENDED" in up or re.search(r"\bSTOPPED\b", up):
+        state = "stopped"
+    else:
+        state = "unknown"
+    match = re.search(r"(\d+)\s*Message", text, re.I)
+    return state, int(match.group(1)) if match else None
+
+
+def status_bar_left(anim_rect, toolbar_rects):
+    """Left edge of the status text, just to the right of the animation buttons.
+
+    The Animation band is wider than the ToolbarWindow32 inside it. On Proteus
+    8.16 the band ends near x=440 and the buttons end near x=346, which is
+    where the 'N Message(s)' counter starts.
+    """
+    if not anim_rect:
+        return None
+    band_l, band_t, band_r, _band_b = anim_rect
+    for rect in toolbar_rects or []:
+        left, top, right, _bottom = rect
+        if band_l <= left and right <= band_r + 2 and abs(top - band_t) <= 4:
+            return right + 4
+    return max(band_l, band_r - 94) + 4
+
+
+def _tab_kind(text):
+    low = (text or "").strip().lower()
+    if "schematic capture" in low:
+        return "schematic"
+    if "project notes" in low:
+        return "notes"
+    if "pcb layout" in low:
+        return "pcb"
+    return ""
+
+
+def find_animation_toolbar(main_hwnd):
+    for c in proteus_child_controls(main_hwnd):
+        if c["text"].strip().lower() == "animation":
+            return c
+    return None
+
+
+def _existing_drive_letters():
+    """Drive letters that exist on this machine. C and D remain the fallback."""
+    if not IS_WINDOWS:
+        return ["C", "D"]
+    found = [letter for letter in "CDEFGHIJKLMNOPQRSTUVWXYZAB" if os.path.exists(f"{letter}:\\")]
+    return found or ["C", "D"]
+
+
+def _hwnd_int(hwnd):
+    """JSON cannot encode a ctypes handle. Store the numeric value."""
+    try:
+        return int(hwnd)
+    except (TypeError, ValueError):
+        value = getattr(hwnd, "value", None)
+        return int(value) if value is not None else 0
 
 
 def resolve_proteus_paths():
@@ -82,12 +396,12 @@ def resolve_proteus_paths():
 
     # 2. Try Standard Known Locations
     if not install_path:
-        candidates = [
-            r"C:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional",
-            r"C:\Program Files\Labcenter Electronics\Proteus 8 Professional",
-            r"D:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional",
-            r"D:\Program Files\Labcenter Electronics\Proteus 8 Professional",
-        ]
+        candidates = []
+        for letter in _existing_drive_letters():
+            for program_files in ("Program Files (x86)", "Program Files"):
+                candidates.append(os.path.join(
+                    f"{letter}:\\", program_files, "Labcenter Electronics", "Proteus 8 Professional"
+                ))
         for c in candidates:
             if os.path.exists(os.path.join(c, "BIN", "PDS.EXE")):
                 install_path = c
@@ -113,15 +427,20 @@ def resolve_proteus_paths():
             samples_dir = cand_samples
 
     if not samples_dir:
-        cand_samples = r"C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\SAMPLES"
-        if os.path.exists(cand_samples):
-            samples_dir = cand_samples
+        for letter in _existing_drive_letters():
+            cand_samples = os.path.join(
+                f"{letter}:\\", "ProgramData", "Labcenter Electronics", "Proteus 8 Professional", "SAMPLES"
+            )
+            if os.path.exists(cand_samples):
+                samples_dir = cand_samples
+                break
 
     return {
         "install_path": install_path or "",
         "pds_exe": pds_exe,
         "prospice_exe": prospice_exe,
         "samples_dir": samples_dir,
+        "program_data": program_data or "",
     }
 
 
@@ -165,7 +484,7 @@ def find_proteus_windows():
                     buff = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, buff, length + 1)
                     title = buff.value
-                    results.append({"hwnd": hwnd, "pid": pid.value, "title": title})
+                    results.append({"hwnd": _hwnd_int(hwnd), "pid": int(pid.value), "title": title})
         return True
 
     user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
@@ -187,9 +506,7 @@ def focus_proteus():
             break
 
     hwnd = target["hwnd"]
-    user32.ShowWindow(hwnd, SW_RESTORE)
-    user32.SetForegroundWindow(hwnd)
-    time.sleep(0.3)
+    target["foreground"] = force_foreground(hwnd) if IS_WINDOWS else False
     return target
 
 
@@ -231,83 +548,300 @@ def tool_proteus_launch(args):
 
     proc = subprocess.Popen(cmd)
 
-    # Wait briefly for main window to appear
+    # Wait briefly for a window owned by this process. Another Proteus
+    # instance already on screen is not this launch.
     for _ in range(8):
         time.sleep(0.5)
         wins = find_proteus_windows()
-        if wins:
+        owned = [window for window in wins if window["pid"] == proc.pid]
+        if owned:
             return {
                 "status": "launched",
                 "pid": proc.pid,
                 "project": project_path or "blank",
-                "active_windows": wins,
+                "active_windows": owned,
             }
 
-    return {"status": "started", "pid": proc.pid, "project": project_path or "blank"}
+    return {
+        "status": "started_window_not_seen",
+        "pid": proc.pid,
+        "project": project_path or "blank",
+        "active_windows": find_proteus_windows(),
+    }
+
+
+def _sim_snapshot(target):
+    st = read_sim_state(target["hwnd"])
+    return st
+
+
+def _wait_for_state(target, wanted, timeout=3.0):
+    """Poll the status bar until the sim state is one of `wanted` or timeout. Returns last snapshot."""
+    deadline = time.time() + timeout
+    st = read_sim_state(target["hwnd"])
+    while st["state"] not in wanted and time.time() < deadline:
+        time.sleep(0.25)
+        st = read_sim_state(target["hwnd"])
+    return st
+
+
+def _tab_texts(tab_hwnd):
+    count = int(user32.SendMessageW(tab_hwnd, 0x1304, 0, 0) or 0)  # TCM_GETITEMCOUNT
+    texts = []
+    TCIF_TEXT = 1
+    for index in range(max(count, 0)):
+        buf = ctypes.create_unicode_buffer(256)
+
+        class TCITEMW(ctypes.Structure):
+            _fields_ = [
+                ("mask", wintypes.UINT),
+                ("dwState", wintypes.DWORD),
+                ("dwStateMask", wintypes.DWORD),
+                ("pszText", wintypes.LPWSTR),
+                ("cchTextMax", ctypes.c_int),
+                ("iImage", ctypes.c_int),
+                ("lParam", wintypes.LPARAM),
+            ]
+
+        item = TCITEMW()
+        item.mask = TCIF_TEXT
+        item.pszText = ctypes.cast(buf, wintypes.LPWSTR)
+        item.cchTextMax = 256
+        user32.SendMessageW(tab_hwnd, 0x133C, index, ctypes.addressof(item))  # TCM_GETITEMW
+        texts.append(buf.value)
+    current = int(user32.SendMessageW(tab_hwnd, 0x130B, 0, 0))  # TCM_GETCURSEL
+    return texts, current
+
+
+def _click_tab(tab_hwnd, index):
+    rect = wintypes.RECT()
+    if not user32.SendMessageW(tab_hwnd, 0x130A, index, ctypes.addressof(rect)):  # TCM_GETITEMRECT
+        return False
+    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user32.ClientToScreen.restype = wintypes.BOOL
+    pt = wintypes.POINT((rect.left + rect.right) // 2, (rect.top + rect.bottom) // 2)
+    user32.ClientToScreen(tab_hwnd, ctypes.byref(pt))
+    send_mouse_click(pt.x, pt.y)
+    return True
+
+
+def _ensure_schematic_capture(target):
+    """Simulation keys hit whatever document tab is active. Project Notes ignores them."""
+    title = target.get("title") or ""
+    kind = _tab_kind(title)
+    active = title
+    tab_hwnd = None
+    if IS_WINDOWS:
+        for child in proteus_child_controls(target["hwnd"]):
+            if child["class"] == "SysTabControl32":
+                tab_hwnd = child["hwnd"]
+                break
+    texts, current = [], -1
+    if tab_hwnd:
+        texts, current = _tab_texts(tab_hwnd)
+        if 0 <= current < len(texts) and texts[current]:
+            active = texts[current]
+            kind = _tab_kind(active) or kind
+    if kind == "schematic":
+        return target, None
+    if tab_hwnd:
+        for index, text in enumerate(texts):
+            if _tab_kind(text) != "schematic":
+                continue
+            _click_tab(tab_hwnd, index)
+            time.sleep(0.4)
+            texts, current = _tab_texts(tab_hwnd)
+            if 0 <= current < len(texts) and _tab_kind(texts[current]) == "schematic":
+                switched = dict(target)
+                switched["title"] = texts[current]
+                switched["foreground"] = force_foreground(target["hwnd"])
+                return switched, None
+            if 0 <= current < len(texts):
+                active = texts[current]
+            break
+    if kind == "notes" or _tab_kind(active) == "notes":
+        return None, {
+            "status": "wrong_tab",
+            "error": "Proteus is on the Project Notes tab. Simulation keys need Schematic Capture.",
+            "active_tab": active,
+            "target_window": title,
+        }
+    return target, None
+
+
+def _prepare(tool_label, require_schematic=False):
+    if not IS_WINDOWS:
+        return None, {"error": "Only supported on Windows."}
+    target = focus_proteus()
+    if not target:
+        return None, {"error": "Proteus is not running or no active window found."}
+    if require_schematic:
+        target, tab_err = _ensure_schematic_capture(target)
+        if tab_err:
+            return None, tab_err
+    return target, None
 
 
 def tool_proteus_start_sim(_args):
     """Start or resume interactive circuit simulation (sends F12)."""
-    if not IS_WINDOWS:
-        return {"error": "Only supported on Windows."}
-
-    target = focus_proteus()
-    if not target:
-        return {"error": "Proteus is not running or no active window found."}
-
-    user32.keybd_event(VK_F12, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_F12, 0, KEYEVENTF_KEYUP, 0)
-
+    target, err = _prepare("start", require_schematic=True)
+    if err:
+        return err
+    before = _sim_snapshot(target)
+    sent, total = send_chord([], VK_F12)
+    after = _wait_for_state(target, {"running"})
     return {
-        "status": "simulation_started",
+        "status": "simulation_running" if after["state"] == "running" else "start_sent_not_verified",
         "action": "sent_F12",
+        "events_sent": f"{sent}/{total}",
+        "foreground": bool(target.get("foreground")),
+        "state_before": before["state"],
+        "state_after": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
         "target_window": target["title"],
     }
 
 
-def tool_proteus_stop_sim(_args):
-    """Stop interactive circuit simulation (sends Shift+F12)."""
-    if not IS_WINDOWS:
-        return {"error": "Only supported on Windows."}
+def tool_proteus_stop_sim(args):
+    """Stop interactive circuit simulation (Proteus shortcut: Shift+Pause), then verify via the status bar.
 
-    target = focus_proteus()
-    if not target:
-        return {"error": "Proteus is not running or no active window found."}
+    Falls back to clicking the Stop button on the Animation toolbar if Shift+Pause did not stop it.
+    """
+    target, err = _prepare("stop", require_schematic=True)
+    if err:
+        return err
+    before = _sim_snapshot(target)
+    attempts = []
 
-    user32.keybd_event(VK_SHIFT, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_F12, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_F12, 0, KEYEVENTF_KEYUP, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_SHIFT, 0, KEYEVENTF_KEYUP, 0)
+    if before["state"] == "stopped":
+        return {
+            "status": "already_stopped",
+            "state_before": before["state"],
+            "status_bar": before["status_bar"],
+            "target_window": target["title"],
+        }
 
+    # Shift+Pause does not stop a paused session. Click Stop first in that case.
+    if stop_clicks_first(before["state"], args.get("no_fallback")):
+        click = click_animation_stop(target["hwnd"])
+        after = _wait_for_state(target, {"stopped"})
+        attempts.append({"method": "click Animation toolbar Stop button", "detail": click,
+                         "state_after": after["state"]})
+        if after["state"] != "stopped":
+            sent, total = send_chord([VK_LSHIFT], VK_PAUSE)
+            after = _wait_for_state(target, {"stopped"})
+            attempts.append({"method": "Shift+Pause (SendInput)", "events_sent": f"{sent}/{total}",
+                             "state_after": after["state"]})
+    else:
+        sent, total = send_chord([VK_LSHIFT], VK_PAUSE)
+        after = _wait_for_state(target, {"stopped"})
+        attempts.append({"method": "Shift+Pause (SendInput)", "events_sent": f"{sent}/{total}",
+                         "state_after": after["state"]})
+        if after["state"] != "stopped" and not args.get("no_fallback"):
+            click = click_animation_stop(target["hwnd"])
+            after = _wait_for_state(target, {"stopped"})
+            attempts.append({"method": "click Animation toolbar Stop button", "detail": click,
+                             "state_after": after["state"]})
+
+    if after["state"] == "stopped":
+        status = "simulation_stopped"
+    elif after["state"] == "unknown":
+        status = "stop_sent_unverified"
+    else:
+        status = "stop_failed_still_" + after["state"]
     return {
-        "status": "simulation_stopped",
-        "action": "sent_Shift+F12",
+        "status": status,
+        "attempts": attempts,
+        "foreground": bool(target.get("foreground")),
+        "state_before": before["state"],
+        "state_after": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
         "target_window": target["title"],
     }
+
+
+def pause_plan(state):
+    """Pause pauses a running sim. A paused sim resumes with F12, not another Pause."""
+    if state == "paused":
+        return {"vk": "F12", "action": "sent_F12", "success": "resumed", "wanted": "running"}
+    return {"vk": "PAUSE", "action": "sent_PAUSE", "success": "paused", "wanted": "paused"}
+
+
+def stop_clicks_first(state, no_fallback=False):
+    """Shift+Pause leaves a paused simulation paused. Click Stop first."""
+    return state == "paused" and not no_fallback
 
 
 def tool_proteus_pause_sim(_args):
-    """Pause or unpause interactive simulation (sends Pause key)."""
-    if not IS_WINDOWS:
-        return {"error": "Only supported on Windows."}
+    """Pause a running simulation with Pause, or resume a paused one with F12.
 
-    target = focus_proteus()
-    if not target:
-        return {"error": "Proteus is not running or no active window found."}
-
-    user32.keybd_event(VK_PAUSE, 0, 0, 0)
-    time.sleep(0.05)
-    user32.keybd_event(VK_PAUSE, 0, KEYEVENTF_KEYUP, 0)
-
+    Proteus does not toggle on Pause. Pause pauses, and F12 resumes.
+    """
+    target, err = _prepare("pause", require_schematic=True)
+    if err:
+        return err
+    before = _sim_snapshot(target)
+    plan = pause_plan(before["state"])
+    if plan["vk"] == "F12":
+        sent, total = send_chord([], VK_F12)
+        after = _wait_for_state(target, {plan["wanted"]})
+        status = plan["success"] if after["state"] == plan["wanted"] else "resume_sent_unverified"
+    else:
+        sent, total = send_chord([], VK_PAUSE)
+        time.sleep(0.5)
+        after = _sim_snapshot(target)
+        if after["state"] == plan["wanted"]:
+            status = plan["success"]
+        elif after["state"] == "unknown":
+            status = "pause_sent_unverified"
+        else:
+            status = "simulation_" + after["state"]
+    action = plan["action"]
     return {
-        "status": "simulation_paused_or_resumed",
-        "action": "sent_PAUSE",
+        "status": status,
+        "action": action,
+        "events_sent": f"{sent}/{total}",
+        "foreground": bool(target.get("foreground")),
+        "state_before": before["state"],
+        "state_after": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
         "target_window": target["title"],
     }
+
+
+STOP_BUTTON_FRACTION = 0.83  # measured: Stop icon centre ~x=320 in animation toolbar 194..346
+
+
+def click_animation_stop(main_hwnd):
+    """Click the Stop button (4th button: Run, Advance, Pause, Stop) on the Animation toolbar."""
+    tb = find_animation_toolbar(main_hwnd)
+    if not tb:
+        return {"error": "Animation toolbar not found"}
+    l, t, r, b = tb["rect"]
+    target_hwnd = tb["hwnd"]
+    # Prefer the real ToolbarWindow32 inside the "Animation" band.
+    for c in proteus_child_controls(main_hwnd):
+        if c["class"] == "ToolbarWindow32" and l <= c["rect"][0] and c["rect"][2] <= r + 2 \
+                and abs(c["rect"][1] - t) <= 4:
+            l, t, r, b = c["rect"]
+            target_hwnd = c["hwnd"]
+            break
+    w = r - l
+    h = b - t
+    x_screen = l + int(w * STOP_BUTTON_FRACTION)
+    y_screen = t + h // 2
+    pt = wintypes.POINT(x_screen, y_screen)
+    user32.ScreenToClient(target_hwnd, ctypes.byref(pt))
+    lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
+    fg_before = user32.GetForegroundWindow()
+    force_foreground(main_hwnd)
+    sent = send_mouse_click(x_screen, y_screen)
+    return {"toolbar_hwnd": target_hwnd, "toolbar_rect": (l, t, r, b),
+            "screen_xy": (x_screen, y_screen), "client_xy": (pt.x, pt.y),
+            "mouse_events_sent": f"{sent}/3"}
 
 
 def tool_proteus_inspect_project(args):
@@ -335,12 +869,17 @@ def tool_proteus_inspect_project(args):
                     "compress_size": info.compress_size,
                 })
 
+            parsed = read_project(str(p))
             return {
                 "file_path": str(p),
-                "is_valid_proteus_project": True,
+                "is_valid_proteus_project": bool(parsed.get("is_valid_proteus_project")),
                 "entries": entries,
                 "files": files_info,
                 "project_xml": project_xml,
+                "sheets": parsed.get("sheets", []),
+                "component_count": len(parsed.get("components") or []),
+                "net_count": len(parsed.get("nets") or []),
+                "warnings": parsed.get("warnings", []),
             }
     except Exception as e:
         return {"error": f"Failed to parse .pdsprj file: {str(e)}"}
@@ -368,30 +907,299 @@ def tool_proteus_list_samples(args):
                         "category": os.path.basename(root),
                     })
 
+    shown = samples[:50]
     return {
         "total": len(samples),
-        "samples": samples[:50],
+        "returned": len(shown),
+        "truncated": len(samples) > len(shown),
+        "samples": shown,
     }
 
 
+def _remaining_proteus():
+    return [{"pid": window["pid"], "title": window["title"]} for window in find_proteus_windows()]
+
+
+def _taskkill_image(image):
+    completed = subprocess.run(["taskkill", "/F", "/IM", image], capture_output=True, text=True)
+    return {"image": image, "returncode": completed.returncode}
+
+
 def tool_proteus_close(args):
-    """Close running Proteus 8 instances."""
+    """Close running Proteus 8 instances.
+
+    WM_CLOSE is sent first. taskkill is only the fallback when a window is
+    still open, and the result says whether anything is still running.
+    """
     if not IS_WINDOWS:
         return {"error": "Only supported on Windows."}
 
-    force = args.get("force", False)
+    force = bool(args.get("force", False))
     wins = find_proteus_windows()
-    closed = []
+    pids = sorted({window["pid"] for window in wins})
+    if not wins and not force:
+        return {"status": "not_running", "pids": []}
 
-    if force:
-        subprocess.run(["taskkill", "/F", "/IM", "PDS.EXE"], capture_output=True)
-        return {"status": "force_killed", "target": "PDS.EXE"}
+    for window in wins:
+        user32.PostMessageW(window["hwnd"], WM_CLOSE, 0, 0)
+    time.sleep(0.6)
+    remaining = _remaining_proteus()
+    if not remaining:
+        return {"status": "closed", "pids": pids, "method": "WM_CLOSE"}
+    if not force:
+        return {"status": "close_sent_still_open", "pids": pids, "remaining": remaining}
 
-    for w in wins:
-        user32.PostMessageW(w["hwnd"], WM_CLOSE, 0, 0)
-        closed.append(w["pid"])
+    killed = [_taskkill_image(image) for image in ("PDS.EXE", "ISIS.EXE", "ARES.EXE")]
+    time.sleep(0.4)
+    remaining = _remaining_proteus()
+    if remaining:
+        return {
+            "status": "force_failed",
+            "pids": pids,
+            "taskkill": killed,
+            "remaining": remaining,
+        }
+    return {"status": "force_killed", "pids": pids, "method": "taskkill", "taskkill": killed}
 
-    return {"status": "close_sent", "pids": list(set(closed))}
+
+def choose_models_dir(program_data, install_path, exists=os.path.isdir):
+    """PROSPICE model DLLs live under ProgramData, not the install DATA tree."""
+    candidates = []
+    if program_data:
+        candidates.append(os.path.join(program_data, "MODELS"))
+    for letter in _existing_drive_letters():
+        candidates.append(os.path.join(
+            f"{letter}:\\", "ProgramData", "Labcenter Electronics", "Proteus 8 Professional", "MODELS"
+        ))
+    if install_path:
+        root = install_path
+        if os.path.basename(install_path.rstrip("\\/")).upper() == "BIN":
+            root = os.path.dirname(install_path)
+        candidates.append(os.path.join(root, "DATA", "MODELS"))
+    seen = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        if exists(path):
+            return path
+    return ""
+
+
+def _directory_snapshot(directory):
+    found = {}
+    if not directory or not os.path.isdir(directory):
+        return found
+    for name in os.listdir(directory):
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            found[os.path.normcase(path)] = os.path.getmtime(path)
+    return found
+
+
+def _new_files(before, directory, ignore=None):
+    ignore = {os.path.normcase(path) for path in (ignore or set())}
+    after = _directory_snapshot(directory)
+    created = []
+    for path, mtime in after.items():
+        if path in ignore:
+            continue
+        if path not in before or mtime > before.get(path, 0):
+            created.append(path)
+    return created
+
+
+def classify_prospice_log(stdout):
+    """Split PROSPICE's #I/#W/#E/#F lines. A zero exit code with #E or #F is a failure."""
+    info, warnings, errors, fatal = [], [], [], []
+    for line in (stdout or "").splitlines():
+        if line.startswith("#I:"):
+            info.append(line[3:].strip())
+        elif line.startswith("#W:"):
+            warnings.append(line[3:].strip())
+        elif line.startswith("#E:"):
+            errors.append(line[3:].strip())
+        elif line.startswith("#F:") or line.startswith("#X:"):
+            fatal.append(line[3:].strip())
+    return {"info": info, "warnings": warnings, "errors": errors, "fatal": fatal}
+
+
+def coerce_tool_args(args):
+    """Accept an object, or a JSON object string when a client quoted the payload."""
+    if args is None:
+        return {}
+    if isinstance(args, str):
+        text = args.strip().lstrip("\ufeff")
+        if not text:
+            return {}
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("tool arguments must be a JSON object")
+        return parsed
+    if not isinstance(args, dict):
+        raise ValueError("tool arguments must be a JSON object")
+    return args
+
+
+def _cap(items, limit=200):
+    items = list(items or [])
+    return items[:limit], len(items) > limit
+
+
+def tool_proteus_read_project(args):
+    """List sheets, parts, nets and a BOM from a .pdsprj file. Does not launch Proteus."""
+    project_path = args.get("project_path")
+    if not project_path:
+        return {"error": "project_path is required"}
+    report = read_project(project_path)
+    if report.get("error"):
+        return report
+    components, components_truncated = _cap(report.get("components"))
+    nets, nets_truncated = _cap(report.get("nets"))
+    report["components"] = components
+    report["nets"] = nets
+    report["truncated"] = components_truncated or nets_truncated
+    return report
+
+
+def tool_proteus_wait_sim(args):
+    """Poll the status bar until the simulation reaches a state, or the timeout elapses."""
+    wanted = args.get("state")
+    if wanted not in {"running", "paused", "stopped"}:
+        return {"error": "state must be running, paused, or stopped"}
+    try:
+        timeout = float(args.get("timeout_seconds", 10))
+    except (TypeError, ValueError):
+        return {"error": "timeout_seconds must be a number"}
+    if timeout <= 0:
+        return {"error": "timeout_seconds must be greater than zero"}
+    target, err = _prepare("wait")
+    if err:
+        return err
+    after = _wait_for_state(target, {wanted}, timeout=timeout)
+    return {
+        "status": "matched" if after["state"] == wanted else "timed_out",
+        "wanted": wanted,
+        "state": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
+        "target_window": target["title"],
+        "foreground": bool(target.get("foreground")),
+    }
+
+
+def tool_proteus_read_messages(args):
+    """Read the status-bar animation text and message count. Does not send keys."""
+    target, err = _prepare("messages")
+    if err:
+        return err
+    state = read_sim_state(target["hwnd"])
+    return {
+        "status": "status_bar_read" if state["status_bar"] is not None else "ocr_unavailable",
+        "state": state["state"],
+        "status_bar": state["status_bar"],
+        "message_count": state["message_count"],
+        "target_window": target["title"],
+        "note": "The message count is the number OCR reads before the word Message. The message body list is not a separate Proteus text control.",
+    }
+
+
+_SIM_CLOCK = re.compile(
+    r"(?:ANIMATING|PAUSED)\s*:\s*.*?(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)",
+    re.I,
+)
+
+
+def _elapsed_seconds(status_bar):
+    """Seconds from the hh:mm:ss clock after ANIMATING: or PAUSED:.
+
+    CPU load and cursor coordinates are not the simulation time.
+    """
+    if not status_bar:
+        return None
+    match = _SIM_CLOCK.search(status_bar)
+    if not match:
+        return None
+    hours = int(match.group(1))
+    minutes = int(match.group(2))
+    seconds = float(match.group(3))
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def tool_proteus_run_for(args):
+    """Start the simulation, wait until the status bar reaches N seconds, then pause.
+
+    Uses the existing F12 and Pause tools. It does not change their key chords.
+    """
+    try:
+        seconds = float(args.get("seconds"))
+    except (TypeError, ValueError):
+        return {"error": "seconds is required and must be a number"}
+    if seconds <= 0:
+        return {"error": "seconds must be greater than zero"}
+    try:
+        timeout = float(args.get("timeout_seconds", seconds + 15))
+    except (TypeError, ValueError):
+        return {"error": "timeout_seconds must be a number"}
+    started = tool_proteus_start_sim({})
+    if started.get("error") or started.get("state_after") != "running":
+        return {"status": "run_not_confirmed", "start": started}
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        target = focus_proteus()
+        if not target:
+            return {"status": "proteus_disappeared", "start": started, "last": last}
+        last = read_sim_state(target["hwnd"])
+        elapsed = _elapsed_seconds(last.get("status_bar"))
+        if last["state"] == "running" and elapsed is not None and elapsed >= seconds:
+            paused = tool_proteus_pause_sim({})
+            return {
+                "status": "ran_and_paused",
+                "elapsed_seconds": elapsed,
+                "start": started,
+                "pause": paused,
+                "status_bar": last["status_bar"],
+            }
+        time.sleep(0.25)
+    return {"status": "timed_out", "start": started, "status_bar": None if not last else last.get("status_bar")}
+
+
+def tool_proteus_screenshot(args):
+    """Save a PNG of the Proteus window using the same capture helper as status OCR."""
+    if not IS_WINDOWS:
+        return {"error": "Only supported on Windows."}
+    if not os.path.exists(OCR_SCRIPT):
+        return {"error": "ocr_region.ps1 was not found next to server.py or at the legacy path."}
+    target, err = _prepare("screenshot")
+    if err:
+        return err
+    rect = wintypes.RECT()
+    user32.GetWindowRect(target["hwnd"], ctypes.byref(rect))
+    output = args.get("output_path") or os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_window.png")
+    try:
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
+             "-L", str(rect.left), "-T", str(rect.top), "-R", str(rect.right), "-B", str(rect.bottom),
+             "-Out", output],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:
+        return {"error": f"screenshot failed: {exc}"}
+    if completed.returncode != 0 or not os.path.exists(output):
+        return {
+            "error": "screenshot helper failed",
+            "returncode": completed.returncode,
+            "stderr": (completed.stderr or "")[:2000],
+        }
+    return {
+        "status": "saved",
+        "output_path": output,
+        "ocr_text": completed.stdout.strip(),
+        "target_window": target["title"],
+        "foreground": bool(target.get("foreground")),
+    }
 
 
 def tool_proteus_run_prospice(args):
@@ -407,13 +1215,49 @@ def tool_proteus_run_prospice(args):
     if not prospice or not os.path.exists(prospice):
         return {"error": "PROSPICE.EXE not found in Proteus BIN directory."}
 
+    timeout = args.get("timeout_seconds", 30)
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        return {"error": "timeout_seconds must be a number"}
+    if timeout <= 0:
+        return {"error": "timeout_seconds must be greater than zero"}
+
+    env = os.environ.copy()
+    if not env.get("MODELS"):
+        models = choose_models_dir(PATHS.get("program_data") or "", PATHS.get("install_path") or "")
+        if models:
+            env["MODELS"] = models
+
+    before = _directory_snapshot(str(p.parent))
     cmd = [prospice, str(p)]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    return {
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "status": "prospice_timeout",
+            "timeout_seconds": timeout,
+            "stdout": (exc.stdout or "")[:8000],
+            "stderr": (exc.stderr or "")[:4000],
+        }
+    log = classify_prospice_log(result.stdout or "")
+    status = "prospice_finished" if result.returncode == 0 and not log["errors"] and not log["fatal"] else "prospice_failed"
+    new_files = _new_files(before, str(p.parent), ignore={str(p)})
+    payload = {
+        "status": status,
         "returncode": result.returncode,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
+        "stdout": (result.stdout or "")[:8000],
+        "stderr": (result.stderr or "")[:4000],
+        "stdout_truncated": len(result.stdout or "") > 8000,
+        "messages": log,
+        "models": env.get("MODELS") or "",
     }
+    if status == "prospice_finished":
+        if new_files:
+            payload["results_files"] = new_files
+        else:
+            payload["results_note"] = "no results were produced"
+    return payload
 
 
 TOOLS = [
@@ -454,7 +1298,7 @@ TOOLS = [
     },
     {
         "name": "proteus_stop_sim",
-        "description": "Stop the interactive simulation in the active Proteus window (Shift+F12).",
+        "description": "Stop the interactive simulation in the active Proteus window (Proteus shortcut Shift+Pause; falls back to the Animation toolbar Stop button). Verifies via the status bar.",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -504,13 +1348,13 @@ TOOLS = [
     },
     {
         "name": "proteus_close",
-        "description": "Close running Proteus 8 instances.",
+        "description": "Ask Proteus to close with WM_CLOSE. If force is true and a window is still open, fall back to taskkill and report whether anything remains.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "force": {
                     "type": "boolean",
-                    "description": "If true, kill process immediately. Default false (sends WM_CLOSE)."
+                    "description": "After WM_CLOSE, taskkill PDS.EXE, ISIS.EXE and ARES.EXE if a window remains. Default false."
                 }
             },
             "required": []
@@ -519,19 +1363,101 @@ TOOLS = [
     },
     {
         "name": "proteus_run_prospice",
-        "description": "Run batch SPICE simulation on an SDF netlist file using PROSPICE.EXE CLI.",
+        "description": "Run PROSPICE.EXE on an SDF netlist. A zero exit code is still a failure when the log contains #E or #F lines.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "sdf_path": {
                     "type": "string",
                     "description": "Path to the .sdf netlist file."
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Wall-clock limit. Default 30."
                 }
             },
             "required": ["sdf_path"]
         },
         "handler": tool_proteus_run_prospice,
-    }
+    },
+    {
+        "name": "proteus_read_project",
+        "description": "Read sheets, components, nets, and a BOM from a .pdsprj file without launching Proteus. Format notes credited to Fretzzz/proteus-mcp (MIT).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {
+                    "type": "string",
+                    "description": "Path to the .pdsprj project file."
+                }
+            },
+            "required": ["project_path"]
+        },
+        "handler": tool_proteus_read_project,
+    },
+    {
+        "name": "proteus_wait_sim",
+        "description": "Wait until the status bar shows running, paused, or stopped, or until timeout_seconds elapses. Does not send keys.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "description": "One of running, paused, stopped."
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "How long to poll. Default 10."
+                }
+            },
+            "required": ["state"]
+        },
+        "handler": tool_proteus_wait_sim,
+    },
+    {
+        "name": "proteus_read_messages",
+        "description": "Read the animation status bar and its message count with Windows OCR. Does not send keys.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        },
+        "handler": tool_proteus_read_messages,
+    },
+    {
+        "name": "proteus_run_for",
+        "description": "Start the simulation with F12, wait until the status-bar time reaches seconds, then press Pause. Same chords as proteus_start_sim and proteus_pause_sim.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "seconds": {
+                    "type": "number",
+                    "description": "Status-bar time to reach before pausing."
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Give up after this many wall-clock seconds. Default is seconds + 15."
+                }
+            },
+            "required": ["seconds"]
+        },
+        "handler": tool_proteus_run_for,
+    },
+    {
+        "name": "proteus_screenshot",
+        "description": "Save a PNG of the Proteus window and return the Windows OCR text of that image.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_path": {
+                    "type": "string",
+                    "description": "PNG path to write. Defaults to a file in TEMP."
+                }
+            },
+            "required": []
+        },
+        "handler": tool_proteus_screenshot,
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
@@ -558,7 +1484,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.0"
+                    "version": "1.0.3"
                 }
             }
         })
@@ -588,7 +1514,23 @@ def handle_request(req):
     elif method == "tools/call":
         params = req.get("params", {})
         tool_name = params.get("name")
-        args = params.get("arguments", {})
+        try:
+            args = coerce_tool_args(params.get("arguments", {}))
+        except (json.JSONDecodeError, ValueError) as exc:
+            send_response({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": json.dumps({
+                            "error": f"Could not read tool arguments: {exc}. Write the JSON-RPC request to a UTF-8 file and pipe that file in. Inline PowerShell quoting breaks JSON.",
+                        }),
+                    }],
+                    "isError": True,
+                },
+            })
+            return
 
         if tool_name not in TOOL_MAP:
             send_response({
@@ -604,6 +1546,7 @@ def handle_request(req):
         try:
             handler = TOOL_MAP[tool_name]["handler"]
             output = handler(args)
+            is_error = isinstance(output, dict) and bool(output.get("error"))
             send_response({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -614,7 +1557,7 @@ def handle_request(req):
                             "text": json.dumps(output, indent=2)
                         }
                     ],
-                    "isError": False
+                    "isError": is_error
                 }
             })
         except Exception as e:
@@ -652,7 +1595,7 @@ def main():
             line = sys.stdin.readline()
             if not line:
                 break
-            line = line.strip()
+            line = line.lstrip("\ufeff").strip()
             if not line:
                 continue
 
@@ -670,6 +1613,12 @@ def main():
             handle_request(req)
         except (KeyboardInterrupt, SystemExit):
             break
+        except json.JSONDecodeError as err:
+            sys.stderr.write(
+                f"Could not parse JSON ({err}). Write the request to a UTF-8 file and pipe that file in. "
+                "Inline PowerShell quoting breaks JSON.\n"
+            )
+            sys.stderr.flush()
         except Exception as err:
             sys.stderr.write(f"Server error: {err}\n")
             sys.stderr.flush()

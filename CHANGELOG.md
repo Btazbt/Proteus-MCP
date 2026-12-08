@@ -1,0 +1,53 @@
+# Changelog
+
+## 1.0.3
+
+### Fixed
+
+Hardware test on Proteus 8.16 SP3:
+
+- The status-bar crop starts at the right edge of the Animation `ToolbarWindow32` (about x=346), so the `N Message(s)` counter is in the image.
+- Simulation time is the `hh:mm:ss` clock after `ANIMATING:` or `PAUSED:`. CPU load and cursor coordinates are ignored. `proteus_run_for` compares that clock with the requested seconds.
+- `proteus_pause_sim` sends Pause while running and F12 while paused. A successful resume returns `resumed`.
+- From the paused state, `proteus_stop_sim` clicks the Stop button before Shift+Pause.
+- Simulation keys check the document tab. Project Notes returns `wrong_tab` unless the Schematic Capture tab can be selected.
+- Components with no reference are dropped. CDB pin lookup skips indexes outside 0..65535 and ignores `OverflowError`.
+- Parts whose instance is only in the device name (`RES#63`, `SWITCH#2`, `$IVOLTMETER#1`) are kept. `TERMINAL LABEL` text names the net (`110AC+`, `110AC-`, `110VAC_In`).
+- `ocr_region.ps1` writes the requested PNG at 1x and OCRs a temporary 3x copy.
+- ProSPICE `MODELS` prefers `ProgramData\\...\\MODELS` and falls back to `<install>\\DATA\\MODELS`. `#X:` log lines are fatal. Exit code 0 with no new results file reports `no results were produced`.
+
+## 1.0.2
+
+### Fixed
+
+- `proteus_close` sends `WM_CLOSE` first. `taskkill` runs only when `force` is true and a window is still open, and the status is `force_failed` when a process remains.
+- Status-bar text counts as stopped only when it says the debugging session has ended, or the word STOPPED. Other OCR text stays `unknown`, so a misread is not reported as a successful stop. `ANIMATING` and `PAUSED` are unchanged.
+- Tool results that contain `error` set MCP `isError`. A JSON arguments string is accepted. A UTF-8 BOM is stripped. A bad JSON line tells the caller to pass the request from a file.
+- `proteus_launch` reports `launched` only when a window belongs to the new process.
+- `proteus_inspect_project` treats a zip as a Proteus project when `ROOT.DSN` or `PROJECT.XML` is present, and adds sheet and component counts.
+- `proteus_list_samples` reports when the 50-item page is truncated.
+- `proteus_run_prospice` reports `prospice_failed` when the log contains `#E` or `#F`, and `prospice_timeout` when the process exceeds the limit.
+- Window handles are stored as integers so status and launch results can be serialized.
+
+### Added
+
+- `proteus_read_project` reads sheets, parts, nets and a BOM from a `.pdsprj` file without launching Proteus. The record layout follows the MIT notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (`docs/FORMAT.md`, Copyright (c) 2026 Fretzzz). This is a separate Python reader.
+- `proteus_wait_sim`, `proteus_read_messages`, `proteus_screenshot`, and `proteus_run_for`. `proteus_run_for` calls the existing F12 and Pause tools.
+
+Graph files (the undocumented LISA partition) are not decoded. Sheet switching, PDF export, and editing the simulation timestep are not guessed from unverified shortcuts.
+
+## 1.0.1
+
+### Fixed
+
+`proteus_stop_sim` reported `simulation_stopped` without stopping the simulation. It sent Shift+F12 through `keybd_event` and left the scan code at 0. Proteus stops on Shift+Pause. Labcenter's VSM manual: PAUSE pauses, SHIFT+PAUSE stops.
+
+Stop now sends Shift+Pause with `SendInput` and scan codes, brings the Proteus window forward with `AttachThreadInput`, and clicks the Animation toolbar Stop button when the chord does not stop the session. The status bar is read with Windows OCR (`proteus_mcp/ocr_region.ps1`). Status values are `simulation_stopped`, `already_stopped`, `stop_sent_unverified`, or `stop_failed_still_<state>`.
+
+### Verified
+
+On Proteus 8.16 SP3: start → `ANIMATING`, pause → `PAUSED`, resume → `ANIMATING`, stop → `VSM debugging session has ended.`, close OK.
+
+## 1.0.0
+
+Imported from the npm package `@shfylqlby/proteus-mcp@1.0.0`. That tree is the commit tagged `v1.0.0-upstream`.
