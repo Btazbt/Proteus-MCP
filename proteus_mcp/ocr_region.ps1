@@ -52,28 +52,52 @@ function New-OcrBitmap($source, $scale) {
 
 if ($BitsOnly) {
     $sw = $bmp.Width; $sh = $bmp.Height
-    $sum = [int64]0
+    $sumAll = [double]0
     $lums = New-Object 'int[]' ($sw * $sh)
+    $hist = New-Object 'int[]' 256
     for ($y = 0; $y -lt $sh; $y++) {
         for ($x = 0; $x -lt $sw; $x++) {
             $c = $bmp.GetPixel($x, $y)
             $lum = [int](0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
+            if ($lum -lt 0) { $lum = 0 }
+            if ($lum -gt 255) { $lum = 255 }
             $lums[$y * $sw + $x] = $lum
-            $sum += $lum
+            $hist[$lum]++
+            $sumAll += $lum
         }
     }
-    $mean = $sum / [Math]::Max($sw * $sh, 1)
     $bmp.Dispose()
+    $total = [Math]::Max($sw * $sh, 1)
+    # Otsu threshold, then ink is the side opposite the corner background.
+    $sumB = [double]0; $wB = 0; $best = [double]0; $thresh = 128
+    for ($t = 0; $t -lt 256; $t++) {
+        $wB += $hist[$t]
+        if ($wB -eq 0) { continue }
+        $wF = $total - $wB
+        if ($wF -le 0) { break }
+        $sumB += $t * $hist[$t]
+        $diff = ($sumB / $wB) - (($sumAll - $sumB) / $wF)
+        $between = [double]$wB * $wF * $diff * $diff
+        if ($between -gt $best) { $best = $between; $thresh = $t }
+    }
+    $bgSamples = @(
+        $lums[0],
+        $lums[$sw - 1],
+        $lums[($sh - 1) * $sw],
+        $lums[(($sh - 1) * $sw) + ($sw - 1)]
+    )
+    $bg = ($bgSamples | Measure-Object -Average).Average
+    $darkInk = $bg -ge $thresh
     Write-Output "P1"
     Write-Output "$sw $sh"
     for ($y = 0; $y -lt $sh; $y++) {
-        $row = @()
+        $chars = New-Object char[] $sw
         for ($x = 0; $x -lt $sw; $x++) {
-            $ink = $lums[$y * $sw + $x]
-            if ($mean -lt 140) { $ink = 255 - $ink }
-            $row += $(if ($ink -lt 150) { "1" } else { "0" })
+            $lum = $lums[$y * $sw + $x]
+            $ink = $(if ($darkInk) { $lum -lt $thresh } else { $lum -gt $thresh })
+            $chars[$x] = $(if ($ink) { [char]'1' } else { [char]'0' })
         }
-        Write-Output ($row -join "")
+        Write-Output (-join $chars)
     }
     exit 0
 }

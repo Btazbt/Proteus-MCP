@@ -14,6 +14,7 @@ from proteus_mcp.clock_read import (
     step_remainder,
     strip_cursor_fields,
     trim_solid_borders,
+    update_plan_lead,
     wall_pause_due,
 )
 from proteus_mcp.server import (
@@ -162,6 +163,10 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(strip_cursor_fields("PAUSED: 00:00:02.000000 y:"), "PAUSED: 00:00:02.000000")
         self.assertEqual(strip_cursor_fields("0 2 Message(s) | ANIMATING: 00:00:01.00 | y:"), "0 2 Message(s) | ANIMATING: 00:00:01.00")
         self.assertFalse(strip_cursor_fields("ANIMATING: 00:00:01.00 | x:").endswith("x:"))
+        leaked = "PAUSED: 00:00:02.150000 | +3700.0 | 4200.0"
+        self.assertEqual(strip_cursor_fields(leaked), "PAUSED: 00:00:02.150000")
+        self.assertNotIn("3700", strip_cursor_fields(leaked))
+        self.assertNotIn("4200", strip_cursor_fields(leaked))
 
     def test_run_control_coasts_then_pauses_on_the_clock(self):
         self.assertEqual(run_control(None, 10, 0.3), "no_clock")
@@ -171,6 +176,8 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(step_remainder(None, 2, 0.6), "hold")
         self.assertEqual(step_remainder(1.2, 2, 0.6), "resume")
         self.assertEqual(step_remainder(1.5, 2, 0.6), "hold")
+        self.assertAlmostEqual(update_plan_lead(0.8, 2.2, 2.0), 1.0)
+        self.assertEqual(update_plan_lead(0.8, None, 2.0), 0.8)
 
     def test_clock_reading_must_stay_monotonic(self):
         reset_clock_monotonic()
@@ -206,6 +213,24 @@ class StatusAndArgsTests(unittest.TestCase):
         learned, border_info = calibrate_templates(banded, "00:00:00.000000")
         self.assertEqual(border_info["rows_trimmed"], 2)
         self.assertEqual(read_clock_glyphs(banded, learned), 0.0)
+        width = len(rows[0])
+        blank = "0" * width
+        solid = "1" * width
+        junk = []
+        for shift in range(6):
+            pattern = ["0"] * width
+            for x in range(shift % 4, width, 4):
+                pattern[x] = "1"
+            junk.append("".join(pattern))
+        laid_out = [blank, blank, blank, solid] + rows + [blank] + junk
+        self.assertEqual(len(segment_glyphs(laid_out, trim=False)), 1)
+        opened, opened_rows, _opened_cols = trim_solid_borders(laid_out)
+        self.assertGreaterEqual(opened_rows, 4)
+        self.assertGreater(len(segment_glyphs(opened, trim=False)), 1)
+        learned_layout, layout_info = calibrate_templates(laid_out, "00:00:00.000000")
+        self.assertGreater(layout_info["rows_trimmed"], 0)
+        self.assertIsNotNone(learned_layout)
+        self.assertEqual(read_clock_glyphs(laid_out, learned_layout), 0.0)
 
     def test_start_pause_stop_chords_unchanged(self):
         with open("proteus_mcp/server.py", encoding="utf-8") as handle:

@@ -27,6 +27,7 @@ try:
         segment_glyphs,
         step_remainder,
         strip_cursor_fields,
+        update_plan_lead,
         WALL_LEAD_S,
         wall_pause_due,
     )
@@ -42,6 +43,7 @@ except ImportError:  # running server.py as a loose file
         segment_glyphs,
         step_remainder,
         strip_cursor_fields,
+        update_plan_lead,
         WALL_LEAD_S,
         wall_pause_due,
     )
@@ -126,6 +128,8 @@ if IS_WINDOWS:
     user32.AttachThreadInput.restype = wintypes.BOOL
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.SetCursorPos.restype = wintypes.BOOL
     user32.BringWindowToTop.argtypes = [wintypes.HWND]
     user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
     user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -363,13 +367,54 @@ def ocr_clock_field(main_hwnd, label=""):
 
 _STATUS_CLASSES = ("msctls_statusbar32", "statusbarwindow32", "statusbar")
 _CLOCK_TEMPLATES = {}
-_PAUSE_LATENCY = WALL_LEAD_S
+_PLAN_LEAD = WALL_LEAD_S
 # None until the first probe or read. False means Proteus is custom-drawing the bar.
 _DIRECT_STATUS = None
 
 
 def _template_path():
     return os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_clock_templates.json")
+
+
+def _lead_path():
+    return os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_pause_lead.json")
+
+
+def _load_plan_lead():
+    global _PLAN_LEAD
+    try:
+        with open(_lead_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return
+    lead = data.get("lead") if isinstance(data, dict) else None
+    if isinstance(lead, (int, float)):
+        _PLAN_LEAD = min(1.5, max(0.25, float(lead)))
+
+
+def _save_plan_lead():
+    try:
+        with open(_lead_path(), "w", encoding="utf-8") as handle:
+            json.dump({"lead": _PLAN_LEAD}, handle)
+    except OSError:
+        pass
+
+
+def park_pointer(hwnd):
+    """Move the pointer into the schematic so a Devices tooltip does not cover the status bar."""
+    if not IS_WINDOWS or not hwnd:
+        return
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return
+    width = rect.right - rect.left
+    height = rect.bottom - rect.top
+    if width < 80 or height < 80:
+        return
+    x = int(rect.left + width * 0.62)
+    y = int(rect.top + height * 0.42)
+    if user32.SetCursorPos(x, y):
+        time.sleep(0.12)
 
 
 def _load_clock_templates():
@@ -383,6 +428,7 @@ def _load_clock_templates():
 
 
 _load_clock_templates()
+_load_plan_lead()
 
 
 def _sb_gettext(hwnd, part):
@@ -467,6 +513,7 @@ def _uia_texts(hwnd):
 def _clock_bits(main_hwnd, label=""):
     if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
         return None
+    park_pointer(main_hwnd)
     left, top, right, bottom = _status_bar_rect(main_hwnd)
     crop = clock_field_rect(left, top, right, bottom, label)
     out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_clock.png")
@@ -571,6 +618,7 @@ def read_sim_state(main_hwnd, allow_ocr=True):
 
     Returns dict: state = running | paused | stopped | unknown, the status text, message count.
     """
+    park_pointer(main_hwnd)
     text, source = _acquire_status_text(main_hwnd, allow_ocr=allow_ocr)
     text = strip_cursor_fields(text) if text else text
     if not text:
@@ -918,19 +966,23 @@ def tool_proteus_launch(args):
             return {"error": f"Project file not found: {project_path}"}
         cmd.append(str(p))
 
+    existing = {window["hwnd"] for window in find_proteus_windows()}
     proc = subprocess.Popen(cmd)
     dismiss = _flag(args, "dismiss_dialogs", False)
 
-    # Wait briefly for a window owned by this process. Another Proteus
-    # instance already on screen is not this launch. A Labcenter report
-    # dialog is not a successful launch.
-    for _ in range(8):
+    # A cold start can take well over 4 s, and the visible frame is sometimes
+    # a child of the process we spawned. Wait, then accept that pid or any
+    # Proteus window that was not already open. A Labcenter report dialog is
+    # not a successful launch.
+    for _ in range(40):
         time.sleep(0.5)
         wins = find_proteus_windows()
         owned = [window for window in wins if window["pid"] == proc.pid]
-        dialog = _blocking_dialog(owned)
+        fresh = [window for window in wins if window["hwnd"] not in existing]
+        candidates = owned or fresh
+        dialog = _blocking_dialog(candidates)
         if dialog and dismiss:
-            for window in owned:
+            for window in candidates:
                 _click_button_named(window["hwnd"], "no")
             time.sleep(0.4)
             continue
@@ -942,14 +994,14 @@ def tool_proteus_launch(args):
                 "project": project_path or "blank",
                 "dialog_title": title,
                 "dialog_text": body,
-                "active_windows": owned,
+                "active_windows": candidates,
             }
-        if owned:
+        if candidates:
             return {
                 "status": "launched",
                 "pid": proc.pid,
                 "project": project_path or "blank",
-                "active_windows": owned,
+                "active_windows": candidates,
             }
 
     return {
@@ -1721,7 +1773,7 @@ def tool_proteus_run_for(args):
 
     Uses the existing F12 and Pause tools. It does not change their key chords.
     """
-    global _PAUSE_LATENCY
+    global _PLAN_LEAD
     try:
         seconds = float(args.get("seconds"))
     except (TypeError, ValueError):
@@ -1753,21 +1805,27 @@ def tool_proteus_run_for(args):
     def _wall():
         return time.time() - wall_started
 
-    def _pause_now():
-        global _PAUSE_LATENCY
-        paused = tool_proteus_pause_sim({"assume_running": True})
-        measured = paused.get("pause_latency_seconds")
-        if isinstance(measured, (int, float)) and 0 < measured < 1.5:
-            _PAUSE_LATENCY = measured
-        return paused
+    def _note_clock(clock):
+        global _PLAN_LEAD
+        if clock is None:
+            return
+        updated = update_plan_lead(_PLAN_LEAD, clock, seconds)
+        if updated != _PLAN_LEAD:
+            _PLAN_LEAD = updated
+            _save_plan_lead()
 
-    def _step_if_short(hwnd, paused):
+    def _pause_now():
+        issued = _wall()
+        paused = tool_proteus_pause_sim({"assume_running": True})
+        return paused, issued
+
+    def _step_if_short(hwnd, paused, issued):
         """Resume in short steps when a real clock shows the early pause was short."""
         after = read_sim_state(hwnd)
         _remember(after.get("status_bar"))
         clock = after.get("clock_seconds")
-        if step_remainder(clock, seconds, _PAUSE_LATENCY) != "resume":
-            return paused, after, clock
+        if step_remainder(clock, seconds, _PLAN_LEAD) != "resume":
+            return paused, after, clock, issued
         tool_proteus_pause_sim({})
         for _step in range(8):
             if time.time() >= deadline:
@@ -1778,17 +1836,24 @@ def tool_proteus_run_for(args):
             clock = after.get("clock_seconds")
             if step_remainder(clock, seconds, 0.12) != "resume":
                 break
-        return _pause_now(), after, clock
+        paused, issued = _pause_now()
+        return paused, after, clock, issued
 
-    def _done(paused, after, clock, source):
+    def _done(paused, after, clock, issued, source):
+        _note_clock(clock)
         approximate = clock is None
+        # elapsed_seconds is the sim estimate at the pause key, or the clock.
+        # wall_seconds includes the status read after the sim has already stopped.
         return {
             "status": "ran_and_paused",
-            "elapsed_seconds": clock if clock is not None else _wall(),
+            "elapsed_seconds": clock if clock is not None else round(issued, 3),
+            "clock_seconds": clock,
+            "wall_seconds": round(_wall(), 3),
             "elapsed_source": source if clock is not None else "wall_clock_approximate",
             "approximate": approximate,
-            "pause_latency_seconds": _PAUSE_LATENCY,
-            "note": "No status-bar clock was read. Elapsed time is wall-clock and approximate; the pause was sent early by the measured key delay." if approximate else None,
+            "pause_latency_seconds": None if not paused else paused.get("pause_latency_seconds"),
+            "plan_lead_seconds": _PLAN_LEAD,
+            "note": "No status-bar clock was read. elapsed_seconds is the wall time from F12 until the pause key. wall_seconds includes the status check after that." if approximate else None,
             "ocr_text": " | ".join(ocr_raw)[-800:],
             "start": started,
             "pause": paused,
@@ -1799,13 +1864,13 @@ def tool_proteus_run_for(args):
         target = focus_proteus()
         if not target:
             return {"status": "proteus_disappeared", "start": started, "last": last, "ocr_text": " | ".join(ocr_raw)[-800:]}
-        # No direct text and no glyph templates: do not OCR on every tick.
-        # Those reads were letting the sim run about a second past the target.
-        if _DIRECT_STATUS is False and not _CLOCK_TEMPLATES:
-            if wall_pause_due(_wall(), seconds, _PAUSE_LATENCY):
-                paused, after, clock = _step_if_short(target["hwnd"], _pause_now())
-                return _done(paused, after, clock, after.get("text_source") if after else None)
-            remaining = (seconds - _PAUSE_LATENCY) - _wall()
+        # No glyph templates and no clock yet: do not OCR on every tick.
+        if not _CLOCK_TEMPLATES and last.get("clock_seconds") is None:
+            if wall_pause_due(_wall(), seconds, _PLAN_LEAD):
+                paused, issued = _pause_now()
+                paused, after, clock, issued = _step_if_short(target["hwnd"], paused, issued)
+                return _done(paused, after, clock, issued, after.get("text_source") if after else None)
+            remaining = (seconds - _PLAN_LEAD) - _wall()
             time.sleep(0.05 if remaining < 0.4 else 0.1)
             continue
         last = read_sim_state(target["hwnd"], allow_ocr=not _CLOCK_TEMPLATES)
@@ -1815,26 +1880,21 @@ def tool_proteus_run_for(args):
             clock_text = ocr_clock_field(target["hwnd"], last.get("status_bar") or "")
             _remember(clock_text)
             clock = accept_monotonic(_elapsed_seconds(clock_text))
-        phase = run_control(clock, seconds, _PAUSE_LATENCY)
-        if phase == "no_clock" and wall_pause_due(_wall(), seconds, _PAUSE_LATENCY):
+        phase = run_control(clock, seconds, _PLAN_LEAD)
+        if phase == "no_clock" and wall_pause_due(_wall(), seconds, _PLAN_LEAD):
             phase = "pause"
         if phase == "pause":
-            before = clock
-            paused = _pause_now()
-            after = read_sim_state(target["hwnd"])
-            if before is not None and after.get("clock_seconds") is not None:
-                delta = max(0.0, after["clock_seconds"] - before)
-                if delta < 1.5:
-                    _PAUSE_LATENCY = delta
-            paused, after, clock = _step_if_short(target["hwnd"], paused)
-            source = "clock" if before is not None else (after.get("text_source") if after else None)
-            return _done(paused, after, clock if clock is not None else before, source)
+            paused, issued = _pause_now()
+            paused, after, clock, issued = _step_if_short(target["hwnd"], paused, issued)
+            source = "clock" if clock is not None else (after.get("text_source") if after else None)
+            return _done(paused, after, clock, issued, source)
         time.sleep(0.05 if phase == "poll" else 0.15)
     return {
         "status": "timed_out",
         "start": started,
         "status_bar": None if not last else last.get("status_bar"),
         "ocr_text": " | ".join(ocr_raw)[-800:],
+        "wall_seconds": round(_wall(), 3),
         "elapsed_source": "wall_clock_approximate" if last.get("clock_seconds") is None else last.get("text_source"),
     }
 

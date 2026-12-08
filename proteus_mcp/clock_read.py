@@ -13,20 +13,22 @@ _CURSOR = re.compile(
     re.I,
 )
 _CURSOR_Y = re.compile(r"(?:\|\s*)?y\s*:\s*\|?\s*[+-]?\d+(?:\.\d+)?", re.I)
+_BARE_NUMBER = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+# 0.6 s key delay plus the 0.15–0.20 s the 8.16 wall fallback still ran past a 2 s target.
+WALL_LEAD_S = 0.8
+_SOLID = 0.70
+
+
 def _drop_stray_axis(part):
-    """Drop a leftover 'x:' or 'y:' that has no coordinate after it."""
+    """Drop a leftover 'x:'/'y:' or a bare coordinate such as '+3700.0'."""
     text = part.strip()
     lower = text.lower()
-    if lower in {"x:", "y:"}:
+    if lower in {"x:", "y:"} or _BARE_NUMBER.match(text):
         return ""
     for suffix in (" y:", " x:"):
         if lower.endswith(suffix):
             return text[: -len(suffix)].rstrip()
     return text
-# Pause-key delay seen on Proteus 8.16 when no sim clock is available.
-# The wall fallback pauses this early so the sim does not run on for another second.
-WALL_LEAD_S = 0.6
-_BORDER_INK = 0.85
 _OCR_DIGIT = str.maketrans({
     "o": "0", "O": "0", "c": "0", "C": "0", "D": "0", "Q": "0",
     "l": "1", "I": "1", "|": "1", "i": "1",
@@ -135,45 +137,126 @@ def step_remainder(clock, target, latency):
     return "resume"
 
 
+def update_plan_lead(lead, clock, target):
+    """Nudge the pause lead by how far the sim clock landed from the target."""
+    if clock is None:
+        return lead
+    return min(1.5, max(0.25, lead + (clock - target)))
+
+
 def _solid_fraction(bits):
     if not bits:
         return 0.0
     return sum(bit == "1" for bit in bits) / len(bits)
 
 
-def trim_solid_borders(rows, ratio=_BORDER_INK):
-    """Drop edge rows and thick edge columns that are nearly solid ink.
+def _crop_to_ink(rows):
+    if not rows or not rows[0]:
+        return [], 0, 0, 0, 0
+    height = len(rows)
+    width = len(rows[0])
+    ink_rows = [y for y in range(height) if "1" in rows[y]]
+    if not ink_rows:
+        return [], height, 0, width, 0
+    top, bottom = ink_rows[0], ink_rows[-1]
+    ink_cols = [x for x in range(width) if any(rows[y][x] == "1" for y in range(top, bottom + 1))]
+    if not ink_cols:
+        return [], height, 0, width, 0
+    left, right = ink_cols[0], ink_cols[-1]
+    cropped = [row[left:right + 1] for row in rows[top:bottom + 1]]
+    return cropped, top, height - 1 - bottom, left, width - 1 - right
 
-    A status-bar border along the bottom joins every glyph into one component.
-    A single solid column is left alone so a digit stem is not peeled off.
+
+def _drop_edge_components(rows):
+    """Clear components that touch the top or bottom while interior ink remains.
+
+    A border line under blank rows, and faint junk along the bottom, touch the
+    crop edge. Digit glyphs sitting between them do not.
+    """
+    if not rows or not rows[0]:
+        return rows
+    height = len(rows)
+    width = len(rows[0])
+    grid = [list(row) for row in rows]
+    seen = [[False] * width for _ in range(height)]
+    components = []
+
+    def neighbors(y, x):
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                ny, nx = y + dy, x + dx
+                if 0 <= ny < height and 0 <= nx < width:
+                    yield ny, nx
+
+    for y in range(height):
+        for x in range(width):
+            if grid[y][x] != "1" or seen[y][x]:
+                continue
+            stack = [(y, x)]
+            seen[y][x] = True
+            cells = []
+            touches_edge = False
+            min_x = max_x = x
+            min_y = max_y = y
+            while stack:
+                cy, cx = stack.pop()
+                cells.append((cy, cx))
+                if cy == 0 or cy == height - 1:
+                    touches_edge = True
+                if cx < min_x:
+                    min_x = cx
+                if cx > max_x:
+                    max_x = cx
+                if cy < min_y:
+                    min_y = cy
+                if cy > max_y:
+                    max_y = cy
+                for ny, nx in neighbors(cy, cx):
+                    if not seen[ny][nx] and grid[ny][nx] == "1":
+                        seen[ny][nx] = True
+                        stack.append((ny, nx))
+            components.append((cells, touches_edge, max_x - min_x + 1, max_y - min_y + 1))
+    interior_ink = sum(len(cells) for cells, touches, _span, _tall in components if not touches)
+    total_ink = sum(len(cells) for cells, _touches, _span, _tall in components)
+    # A tight glyph crop touches the frame, so only clear edge ink when the
+    # digits themselves sit inside the frame.
+    if total_ink == 0 or interior_ink < 0.4 * total_ink:
+        return rows
+    limit = max(6, int(0.25 * height))
+    for cells, touches_edge, span, tall in components:
+        if touches_edge and tall <= limit:
+            for cy, cx in cells:
+                grid[cy][cx] = "0"
+        elif span >= int(0.65 * width) and tall <= 2:
+            for cy, cx in cells:
+                grid[cy][cx] = "0"
+    return ["".join(row) for row in grid]
+
+
+def trim_solid_borders(rows, ratio=_SOLID):
+    """Remove blank margins, solid edge lines, and junk that touches the crop edge.
+
+    Proteus clock crops have blank rows, then a solid line a few rows in, then
+    the digits, then a low-ink band at the bottom. Peeling only a solid row that
+    is already the outer edge never reaches that line.
     Returns (rows, rows_trimmed, cols_trimmed).
     """
     if not rows or not rows[0]:
         return [], 0, 0
     width = min(len(row) for row in rows)
     kept = [row[:width] for row in rows]
-    removed_rows = 0
-    while kept and (_solid_fraction(kept[0]) >= ratio or _solid_fraction(kept[-1]) >= ratio):
-        if _solid_fraction(kept[0]) >= ratio:
-            kept = kept[1:]
-            removed_rows += 1
-            continue
-        kept = kept[:-1]
-        removed_rows += 1
-    removed_cols = 0
-    if not kept:
-        return [], removed_rows, 0
-
-    def solid_col(index):
-        return _solid_fraction("".join(row[index] for row in kept)) >= ratio
-
-    while len(kept[0]) >= 2 and solid_col(0) and solid_col(1):
-        kept = [row[1:] for row in kept]
-        removed_cols += 1
-    while len(kept[0]) >= 2 and solid_col(len(kept[0]) - 1) and solid_col(len(kept[0]) - 2):
-        kept = [row[:-1] for row in kept]
-        removed_cols += 1
-    return kept, removed_rows, removed_cols
+    cleared = []
+    for row in kept:
+        # A full-width line joins every glyph. Digit rows keep gaps, so they stay under this.
+        if _solid_fraction(row) >= ratio:
+            cleared.append("0" * width)
+        else:
+            cleared.append(row)
+    cleared = _drop_edge_components(cleared)
+    cropped, top, bottom, left, right = _crop_to_ink(cleared)
+    return cropped, top + bottom, left + right
 
 
 def segment_glyphs(rows, trim=True):
