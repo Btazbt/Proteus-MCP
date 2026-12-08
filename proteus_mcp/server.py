@@ -15,6 +15,11 @@ import platform
 import re
 from pathlib import Path
 
+try:
+    from proteus_mcp.project_read import read_project
+except ImportError:  # running server.py as a loose file
+    from project_read import read_project
+
 IS_WINDOWS = platform.system() == "Windows"
 
 if IS_WINDOWS:
@@ -276,20 +281,29 @@ def read_sim_state(main_hwnd):
     text = ocr_status_bar(main_hwnd)
     if text is None:
         return {"state": "unknown", "status_bar": None, "message_count": None}
+    state, message_count = classify_status_bar(text)
+    return {"state": state, "status_bar": text, "message_count": message_count}
+
+
+def classify_status_bar(text):
+    """Map OCR text to running, paused, stopped, or unknown.
+
+    Stopped requires a positive phrase. Other text stays unknown so a misread
+    does not count as a successful stop. ANIMATING and PAUSED are unchanged.
+    """
+    if text is None:
+        return "unknown", None
     up = text.upper()
     if "ANIMATING" in up:
         state = "running"
     elif "PAUSED" in up:
         state = "paused"
-    elif text.strip() == "":
-        state = "unknown"
-    else:
+    elif "SESSION HAS ENDED" in up or re.search(r"\bSTOPPED\b", up):
         state = "stopped"
-    m = None
-    mm = re.search(r"(\d+)\s*Message", text, re.I)
-    if mm:
-        m = int(mm.group(1))
-    return {"state": state, "status_bar": text, "message_count": m}
+    else:
+        state = "unknown"
+    match = re.search(r"(\d+)\s*Message", text, re.I)
+    return state, int(match.group(1)) if match else None
 
 
 def find_animation_toolbar(main_hwnd):
@@ -297,6 +311,23 @@ def find_animation_toolbar(main_hwnd):
         if c["text"].strip().lower() == "animation":
             return c
     return None
+
+
+def _existing_drive_letters():
+    """Drive letters that exist on this machine. C and D remain the fallback."""
+    if not IS_WINDOWS:
+        return ["C", "D"]
+    found = [letter for letter in "CDEFGHIJKLMNOPQRSTUVWXYZAB" if os.path.exists(f"{letter}:\\")]
+    return found or ["C", "D"]
+
+
+def _hwnd_int(hwnd):
+    """JSON cannot encode a ctypes handle. Store the numeric value."""
+    try:
+        return int(hwnd)
+    except (TypeError, ValueError):
+        value = getattr(hwnd, "value", None)
+        return int(value) if value is not None else 0
 
 
 def resolve_proteus_paths():
@@ -333,12 +364,12 @@ def resolve_proteus_paths():
 
     # 2. Try Standard Known Locations
     if not install_path:
-        candidates = [
-            r"C:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional",
-            r"C:\Program Files\Labcenter Electronics\Proteus 8 Professional",
-            r"D:\Program Files (x86)\Labcenter Electronics\Proteus 8 Professional",
-            r"D:\Program Files\Labcenter Electronics\Proteus 8 Professional",
-        ]
+        candidates = []
+        for letter in _existing_drive_letters():
+            for program_files in ("Program Files (x86)", "Program Files"):
+                candidates.append(os.path.join(
+                    f"{letter}:\\", program_files, "Labcenter Electronics", "Proteus 8 Professional"
+                ))
         for c in candidates:
             if os.path.exists(os.path.join(c, "BIN", "PDS.EXE")):
                 install_path = c
@@ -364,9 +395,13 @@ def resolve_proteus_paths():
             samples_dir = cand_samples
 
     if not samples_dir:
-        cand_samples = r"C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\SAMPLES"
-        if os.path.exists(cand_samples):
-            samples_dir = cand_samples
+        for letter in _existing_drive_letters():
+            cand_samples = os.path.join(
+                f"{letter}:\\", "ProgramData", "Labcenter Electronics", "Proteus 8 Professional", "SAMPLES"
+            )
+            if os.path.exists(cand_samples):
+                samples_dir = cand_samples
+                break
 
     return {
         "install_path": install_path or "",
@@ -416,7 +451,7 @@ def find_proteus_windows():
                     buff = ctypes.create_unicode_buffer(length + 1)
                     user32.GetWindowTextW(hwnd, buff, length + 1)
                     title = buff.value
-                    results.append({"hwnd": hwnd, "pid": pid.value, "title": title})
+                    results.append({"hwnd": _hwnd_int(hwnd), "pid": int(pid.value), "title": title})
         return True
 
     user32.EnumWindows(WNDENUMPROC(enum_cb), 0)
@@ -480,19 +515,26 @@ def tool_proteus_launch(args):
 
     proc = subprocess.Popen(cmd)
 
-    # Wait briefly for main window to appear
+    # Wait briefly for a window owned by this process. Another Proteus
+    # instance already on screen is not this launch.
     for _ in range(8):
         time.sleep(0.5)
         wins = find_proteus_windows()
-        if wins:
+        owned = [window for window in wins if window["pid"] == proc.pid]
+        if owned:
             return {
                 "status": "launched",
                 "pid": proc.pid,
                 "project": project_path or "blank",
-                "active_windows": wins,
+                "active_windows": owned,
             }
 
-    return {"status": "started", "pid": proc.pid, "project": project_path or "blank"}
+    return {
+        "status": "started_window_not_seen",
+        "pid": proc.pid,
+        "project": project_path or "blank",
+        "active_windows": find_proteus_windows(),
+    }
 
 
 def _sim_snapshot(target):
@@ -667,12 +709,17 @@ def tool_proteus_inspect_project(args):
                     "compress_size": info.compress_size,
                 })
 
+            parsed = read_project(str(p))
             return {
                 "file_path": str(p),
-                "is_valid_proteus_project": True,
+                "is_valid_proteus_project": bool(parsed.get("is_valid_proteus_project")),
                 "entries": entries,
                 "files": files_info,
                 "project_xml": project_xml,
+                "sheets": parsed.get("sheets", []),
+                "component_count": len(parsed.get("components") or []),
+                "net_count": len(parsed.get("nets") or []),
+                "warnings": parsed.get("warnings", []),
             }
     except Exception as e:
         return {"error": f"Failed to parse .pdsprj file: {str(e)}"}
@@ -700,30 +747,247 @@ def tool_proteus_list_samples(args):
                         "category": os.path.basename(root),
                     })
 
+    shown = samples[:50]
     return {
         "total": len(samples),
-        "samples": samples[:50],
+        "returned": len(shown),
+        "truncated": len(samples) > len(shown),
+        "samples": shown,
     }
 
 
+def _remaining_proteus():
+    return [{"pid": window["pid"], "title": window["title"]} for window in find_proteus_windows()]
+
+
+def _taskkill_image(image):
+    completed = subprocess.run(["taskkill", "/F", "/IM", image], capture_output=True, text=True)
+    return {"image": image, "returncode": completed.returncode}
+
+
 def tool_proteus_close(args):
-    """Close running Proteus 8 instances."""
+    """Close running Proteus 8 instances.
+
+    WM_CLOSE is sent first. taskkill is only the fallback when a window is
+    still open, and the result says whether anything is still running.
+    """
     if not IS_WINDOWS:
         return {"error": "Only supported on Windows."}
 
-    force = args.get("force", False)
+    force = bool(args.get("force", False))
     wins = find_proteus_windows()
-    closed = []
+    pids = sorted({window["pid"] for window in wins})
+    if not wins and not force:
+        return {"status": "not_running", "pids": []}
 
-    if force:
-        subprocess.run(["taskkill", "/F", "/IM", "PDS.EXE"], capture_output=True)
-        return {"status": "force_killed", "target": "PDS.EXE"}
+    for window in wins:
+        user32.PostMessageW(window["hwnd"], WM_CLOSE, 0, 0)
+    time.sleep(0.6)
+    remaining = _remaining_proteus()
+    if not remaining:
+        return {"status": "closed", "pids": pids, "method": "WM_CLOSE"}
+    if not force:
+        return {"status": "close_sent_still_open", "pids": pids, "remaining": remaining}
 
-    for w in wins:
-        user32.PostMessageW(w["hwnd"], WM_CLOSE, 0, 0)
-        closed.append(w["pid"])
+    killed = [_taskkill_image(image) for image in ("PDS.EXE", "ISIS.EXE", "ARES.EXE")]
+    time.sleep(0.4)
+    remaining = _remaining_proteus()
+    if remaining:
+        return {
+            "status": "force_failed",
+            "pids": pids,
+            "taskkill": killed,
+            "remaining": remaining,
+        }
+    return {"status": "force_killed", "pids": pids, "method": "taskkill", "taskkill": killed}
 
-    return {"status": "close_sent", "pids": list(set(closed))}
+
+def classify_prospice_log(stdout):
+    """Split PROSPICE's #I/#W/#E/#F lines. A zero exit code with #E or #F is a failure."""
+    info, warnings, errors, fatal = [], [], [], []
+    for line in (stdout or "").splitlines():
+        if line.startswith("#I:"):
+            info.append(line[3:].strip())
+        elif line.startswith("#W:"):
+            warnings.append(line[3:].strip())
+        elif line.startswith("#E:"):
+            errors.append(line[3:].strip())
+        elif line.startswith("#F:"):
+            fatal.append(line[3:].strip())
+    return {"info": info, "warnings": warnings, "errors": errors, "fatal": fatal}
+
+
+def coerce_tool_args(args):
+    """Accept an object, or a JSON object string when a client quoted the payload."""
+    if args is None:
+        return {}
+    if isinstance(args, str):
+        text = args.strip().lstrip("\ufeff")
+        if not text:
+            return {}
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            raise ValueError("tool arguments must be a JSON object")
+        return parsed
+    if not isinstance(args, dict):
+        raise ValueError("tool arguments must be a JSON object")
+    return args
+
+
+def _cap(items, limit=200):
+    items = list(items or [])
+    return items[:limit], len(items) > limit
+
+
+def tool_proteus_read_project(args):
+    """List sheets, parts, nets and a BOM from a .pdsprj file. Does not launch Proteus."""
+    project_path = args.get("project_path")
+    if not project_path:
+        return {"error": "project_path is required"}
+    report = read_project(project_path)
+    if report.get("error"):
+        return report
+    components, components_truncated = _cap(report.get("components"))
+    nets, nets_truncated = _cap(report.get("nets"))
+    report["components"] = components
+    report["nets"] = nets
+    report["truncated"] = components_truncated or nets_truncated
+    return report
+
+
+def tool_proteus_wait_sim(args):
+    """Poll the status bar until the simulation reaches a state, or the timeout elapses."""
+    wanted = args.get("state")
+    if wanted not in {"running", "paused", "stopped"}:
+        return {"error": "state must be running, paused, or stopped"}
+    try:
+        timeout = float(args.get("timeout_seconds", 10))
+    except (TypeError, ValueError):
+        return {"error": "timeout_seconds must be a number"}
+    if timeout <= 0:
+        return {"error": "timeout_seconds must be greater than zero"}
+    target, err = _prepare("wait")
+    if err:
+        return err
+    after = _wait_for_state(target, {wanted}, timeout=timeout)
+    return {
+        "status": "matched" if after["state"] == wanted else "timed_out",
+        "wanted": wanted,
+        "state": after["state"],
+        "status_bar": after["status_bar"],
+        "message_count": after["message_count"],
+        "target_window": target["title"],
+        "foreground": bool(target.get("foreground")),
+    }
+
+
+def tool_proteus_read_messages(args):
+    """Read the status-bar animation text and message count. Does not send keys."""
+    target, err = _prepare("messages")
+    if err:
+        return err
+    state = read_sim_state(target["hwnd"])
+    return {
+        "status": "status_bar_read" if state["status_bar"] is not None else "ocr_unavailable",
+        "state": state["state"],
+        "status_bar": state["status_bar"],
+        "message_count": state["message_count"],
+        "target_window": target["title"],
+        "note": "The message count is the number OCR reads before the word Message. The message body list is not a separate Proteus text control.",
+    }
+
+
+def _elapsed_seconds(status_bar):
+    if not status_bar:
+        return None
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(ms|us|s|m)?", status_bar, re.I)
+    if not match:
+        return None
+    value = float(match.group(1))
+    unit = (match.group(2) or "s").lower()
+    if unit == "ms":
+        return value / 1000.0
+    if unit == "us":
+        return value / 1_000_000.0
+    if unit == "m":
+        return value * 60.0
+    return value
+
+
+def tool_proteus_run_for(args):
+    """Start the simulation, wait until the status bar reaches N seconds, then pause.
+
+    Uses the existing F12 and Pause tools. It does not change their key chords.
+    """
+    try:
+        seconds = float(args.get("seconds"))
+    except (TypeError, ValueError):
+        return {"error": "seconds is required and must be a number"}
+    if seconds <= 0:
+        return {"error": "seconds must be greater than zero"}
+    try:
+        timeout = float(args.get("timeout_seconds", seconds + 15))
+    except (TypeError, ValueError):
+        return {"error": "timeout_seconds must be a number"}
+    started = tool_proteus_start_sim({})
+    if started.get("error") or started.get("state_after") != "running":
+        return {"status": "run_not_confirmed", "start": started}
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        target = focus_proteus()
+        if not target:
+            return {"status": "proteus_disappeared", "start": started, "last": last}
+        last = read_sim_state(target["hwnd"])
+        elapsed = _elapsed_seconds(last.get("status_bar"))
+        if last["state"] == "running" and elapsed is not None and elapsed >= seconds:
+            paused = tool_proteus_pause_sim({})
+            return {
+                "status": "ran_and_paused",
+                "elapsed_seconds": elapsed,
+                "start": started,
+                "pause": paused,
+                "status_bar": last["status_bar"],
+            }
+        time.sleep(0.25)
+    return {"status": "timed_out", "start": started, "status_bar": None if not last else last.get("status_bar")}
+
+
+def tool_proteus_screenshot(args):
+    """Save a PNG of the Proteus window using the same capture helper as status OCR."""
+    if not IS_WINDOWS:
+        return {"error": "Only supported on Windows."}
+    if not os.path.exists(OCR_SCRIPT):
+        return {"error": "ocr_region.ps1 was not found next to server.py or at the legacy path."}
+    target, err = _prepare("screenshot")
+    if err:
+        return err
+    rect = wintypes.RECT()
+    user32.GetWindowRect(target["hwnd"], ctypes.byref(rect))
+    output = args.get("output_path") or os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_window.png")
+    try:
+        completed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
+             "-L", str(rect.left), "-T", str(rect.top), "-R", str(rect.right), "-B", str(rect.bottom),
+             "-Out", output],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except Exception as exc:
+        return {"error": f"screenshot failed: {exc}"}
+    if completed.returncode != 0 or not os.path.exists(output):
+        return {
+            "error": "screenshot helper failed",
+            "returncode": completed.returncode,
+            "stderr": (completed.stderr or "")[:2000],
+        }
+    return {
+        "status": "saved",
+        "output_path": output,
+        "ocr_text": completed.stdout.strip(),
+        "target_window": target["title"],
+        "foreground": bool(target.get("foreground")),
+    }
 
 
 def tool_proteus_run_prospice(args):
@@ -739,12 +1003,39 @@ def tool_proteus_run_prospice(args):
     if not prospice or not os.path.exists(prospice):
         return {"error": "PROSPICE.EXE not found in Proteus BIN directory."}
 
+    timeout = args.get("timeout_seconds", 30)
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        return {"error": "timeout_seconds must be a number"}
+    if timeout <= 0:
+        return {"error": "timeout_seconds must be greater than zero"}
+
+    env = os.environ.copy()
+    install = PATHS.get("install_path") or ""
+    models = os.path.join(install, "DATA", "MODELS") if install else ""
+    if models and os.path.isdir(models) and not env.get("MODELS"):
+        env["MODELS"] = models
+
     cmd = [prospice, str(p)]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "status": "prospice_timeout",
+            "timeout_seconds": timeout,
+            "stdout": (exc.stdout or "")[:8000],
+            "stderr": (exc.stderr or "")[:4000],
+        }
+    log = classify_prospice_log(result.stdout or "")
+    status = "prospice_finished" if result.returncode == 0 and not log["errors"] and not log["fatal"] else "prospice_failed"
     return {
+        "status": status,
         "returncode": result.returncode,
-        "stdout": result.stdout,
-        "stderr": result.stderr,
+        "stdout": (result.stdout or "")[:8000],
+        "stderr": (result.stderr or "")[:4000],
+        "stdout_truncated": len(result.stdout or "") > 8000,
+        "messages": log,
     }
 
 
@@ -836,13 +1127,13 @@ TOOLS = [
     },
     {
         "name": "proteus_close",
-        "description": "Close running Proteus 8 instances.",
+        "description": "Ask Proteus to close with WM_CLOSE. If force is true and a window is still open, fall back to taskkill and report whether anything remains.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "force": {
                     "type": "boolean",
-                    "description": "If true, kill process immediately. Default false (sends WM_CLOSE)."
+                    "description": "After WM_CLOSE, taskkill PDS.EXE, ISIS.EXE and ARES.EXE if a window remains. Default false."
                 }
             },
             "required": []
@@ -851,19 +1142,101 @@ TOOLS = [
     },
     {
         "name": "proteus_run_prospice",
-        "description": "Run batch SPICE simulation on an SDF netlist file using PROSPICE.EXE CLI.",
+        "description": "Run PROSPICE.EXE on an SDF netlist. A zero exit code is still a failure when the log contains #E or #F lines.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "sdf_path": {
                     "type": "string",
                     "description": "Path to the .sdf netlist file."
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Wall-clock limit. Default 30."
                 }
             },
             "required": ["sdf_path"]
         },
         "handler": tool_proteus_run_prospice,
-    }
+    },
+    {
+        "name": "proteus_read_project",
+        "description": "Read sheets, components, nets, and a BOM from a .pdsprj file without launching Proteus. Format notes credited to Fretzzz/proteus-mcp (MIT).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project_path": {
+                    "type": "string",
+                    "description": "Path to the .pdsprj project file."
+                }
+            },
+            "required": ["project_path"]
+        },
+        "handler": tool_proteus_read_project,
+    },
+    {
+        "name": "proteus_wait_sim",
+        "description": "Wait until the status bar shows running, paused, or stopped, or until timeout_seconds elapses. Does not send keys.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state": {
+                    "type": "string",
+                    "description": "One of running, paused, stopped."
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "How long to poll. Default 10."
+                }
+            },
+            "required": ["state"]
+        },
+        "handler": tool_proteus_wait_sim,
+    },
+    {
+        "name": "proteus_read_messages",
+        "description": "Read the animation status bar and its message count with Windows OCR. Does not send keys.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+            "required": []
+        },
+        "handler": tool_proteus_read_messages,
+    },
+    {
+        "name": "proteus_run_for",
+        "description": "Start the simulation with F12, wait until the status-bar time reaches seconds, then press Pause. Same chords as proteus_start_sim and proteus_pause_sim.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "seconds": {
+                    "type": "number",
+                    "description": "Status-bar time to reach before pausing."
+                },
+                "timeout_seconds": {
+                    "type": "number",
+                    "description": "Give up after this many wall-clock seconds. Default is seconds + 15."
+                }
+            },
+            "required": ["seconds"]
+        },
+        "handler": tool_proteus_run_for,
+    },
+    {
+        "name": "proteus_screenshot",
+        "description": "Save a PNG of the Proteus window and return the Windows OCR text of that image.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_path": {
+                    "type": "string",
+                    "description": "PNG path to write. Defaults to a file in TEMP."
+                }
+            },
+            "required": []
+        },
+        "handler": tool_proteus_screenshot,
+    },
 ]
 
 TOOL_MAP = {t["name"]: t for t in TOOLS}
@@ -890,7 +1263,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.1"
+                    "version": "1.0.2"
                 }
             }
         })
@@ -920,7 +1293,23 @@ def handle_request(req):
     elif method == "tools/call":
         params = req.get("params", {})
         tool_name = params.get("name")
-        args = params.get("arguments", {})
+        try:
+            args = coerce_tool_args(params.get("arguments", {}))
+        except (json.JSONDecodeError, ValueError) as exc:
+            send_response({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": json.dumps({
+                            "error": f"Could not read tool arguments: {exc}. Write the JSON-RPC request to a UTF-8 file and pipe that file in. Inline PowerShell quoting breaks JSON.",
+                        }),
+                    }],
+                    "isError": True,
+                },
+            })
+            return
 
         if tool_name not in TOOL_MAP:
             send_response({
@@ -936,6 +1325,7 @@ def handle_request(req):
         try:
             handler = TOOL_MAP[tool_name]["handler"]
             output = handler(args)
+            is_error = isinstance(output, dict) and bool(output.get("error"))
             send_response({
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -946,7 +1336,7 @@ def handle_request(req):
                             "text": json.dumps(output, indent=2)
                         }
                     ],
-                    "isError": False
+                    "isError": is_error
                 }
             })
         except Exception as e:
@@ -984,7 +1374,7 @@ def main():
             line = sys.stdin.readline()
             if not line:
                 break
-            line = line.strip()
+            line = line.lstrip("\ufeff").strip()
             if not line:
                 continue
 
@@ -1002,6 +1392,12 @@ def main():
             handle_request(req)
         except (KeyboardInterrupt, SystemExit):
             break
+        except json.JSONDecodeError as err:
+            sys.stderr.write(
+                f"Could not parse JSON ({err}). Write the request to a UTF-8 file and pipe that file in. "
+                "Inline PowerShell quoting breaks JSON.\n"
+            )
+            sys.stderr.flush()
         except Exception as err:
             sys.stderr.write(f"Server error: {err}\n")
             sys.stderr.flush()

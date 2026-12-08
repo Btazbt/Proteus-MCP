@@ -19,7 +19,9 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.1 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.2 is the maintained line in this repository.
+
+Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz). The Python reader in this repository is separate from that project.
 
 ## Requirements
 
@@ -137,7 +139,18 @@ Tool results are JSON objects. Failures use an `error` string.
 | `proteus_inspect_project` | `project_path` (required string) | `file_path`, `is_valid_proteus_project`, `entries`, `files` (`filename`, `file_size`, `compress_size`), `project_xml` |
 | `proteus_list_samples` | `query` (optional string, matched case-insensitively against the path) | `total`, `samples` (at most 50 items: `name`, `relative_path`, `full_path`, `category`) |
 | `proteus_close` | `force` (optional boolean, default `false`) | `close_sent` with `pids`, or `force_killed` with `target` `PDS.EXE` when `force` is true |
-| `proteus_run_prospice` | `sdf_path` (required string, a `.sdf` netlist) | `returncode`, `stdout`, `stderr` from `PROSPICE.EXE` (30 second timeout) |
+| `proteus_run_prospice` | `sdf_path` (required), `timeout_seconds` (optional, default 30) | `status` `prospice_finished`, `prospice_failed`, or `prospice_timeout`; `returncode`, truncated `stdout`/`stderr`, and `messages` split into info, warnings, errors, fatal |
+| `proteus_read_project` | `project_path` (required) | sheets, components (ref, value, device, package, pins), nets, BOM, firmware paths, warnings. Does not launch Proteus |
+| `proteus_wait_sim` | `state` (`running`, `paused`, or `stopped`), `timeout_seconds` (optional, default 10) | `matched` or `timed_out`, plus the status-bar fields. Does not send keys |
+| `proteus_read_messages` | none | status-bar text, animation state, and the OCR message count. Does not send keys |
+| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool, waits until the status-bar time reaches `seconds`, then pauses with the Pause tool |
+| `proteus_screenshot` | `output_path` (optional PNG path) | `saved` and the PNG path, plus the OCR text of that capture |
+
+`proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.
+
+`proteus_launch` returns `launched` when a window belongs to the new process, and `started_window_not_seen` when it does not.
+
+Stopped simulation text is `VSM debugging session has ended.` Other unrecognized status-bar text stays `unknown`.
 
 `state_before` and `state_after` are `running`, `paused`, `stopped`, or `unknown`.
 
@@ -186,5 +199,7 @@ See [SECURITY.md](SECURITY.md). Report vulnerabilities through the Security tab 
 ## License
 
 MIT. Copyright (c) 2026 Shofiyul Qalby. Copyright (c) 2026 Brian C Thompson. See [LICENSE](LICENSE).
+
+The `.pdsprj` record layout used by `proteus_read_project` is credited to Fretzzz, Copyright (c) 2026 Fretzzz, MIT, https://github.com/Fretzzz/proteus-mcp.
 
 Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby.

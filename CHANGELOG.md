@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.2
+
+### Fixed
+
+- `proteus_close` sends `WM_CLOSE` first. `taskkill` runs only when `force` is true and a window is still open, and the status is `force_failed` when a process remains.
+- Status-bar text counts as stopped only when it says the debugging session has ended, or the word STOPPED. Other OCR text stays `unknown`, so a misread is not reported as a successful stop. `ANIMATING` and `PAUSED` are unchanged.
+- Tool results that contain `error` set MCP `isError`. A JSON arguments string is accepted. A UTF-8 BOM is stripped. A bad JSON line tells the caller to pass the request from a file.
+- `proteus_launch` reports `launched` only when a window belongs to the new process.
+- `proteus_inspect_project` treats a zip as a Proteus project when `ROOT.DSN` or `PROJECT.XML` is present, and adds sheet and component counts.
+- `proteus_list_samples` reports when the 50-item page is truncated.
+- `proteus_run_prospice` reports `prospice_failed` when the log contains `#E` or `#F`, and `prospice_timeout` when the process exceeds the limit.
+- Window handles are stored as integers so status and launch results can be serialized.
+
+### Added
+
+- `proteus_read_project` reads sheets, parts, nets and a BOM from a `.pdsprj` file without launching Proteus. The record layout follows the MIT notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (`docs/FORMAT.md`, Copyright (c) 2026 Fretzzz). This is a separate Python reader.
+- `proteus_wait_sim`, `proteus_read_messages`, `proteus_screenshot`, and `proteus_run_for`. `proteus_run_for` calls the existing F12 and Pause tools.
+
+Graph files (the undocumented LISA partition) are not decoded. Sheet switching, PDF export, and editing the simulation timestep are not guessed from unverified shortcuts.
+
 ## 1.0.1
 
 ### Fixed
