@@ -13,6 +13,9 @@ from proteus_mcp.server import (
     classify_status_bar,
     clock_field_rect,
     coerce_tool_args,
+    find_doc_tab_strip,
+    run_for_sleep,
+    schematic_tab_click_point,
     pause_plan,
     prospice_timeout_payload,
     run_for_elapsed,
@@ -58,7 +61,11 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(run_for_elapsed(None, 2.1, 2), (2.1, "wall_clock"))
         self.assertEqual(run_for_elapsed(1.65, 17, 2)[1], None)
         self.assertEqual(run_for_elapsed(29.9, 2, 2), (29.9, "ocr"))
-        self.assertEqual(clock_field_rect(350, 700, 900, 724)[:2], (518, 694))
+        self.assertEqual(clock_field_rect(350, 700, 900, 724)[:2], (398, 694))
+        self.assertLess(clock_field_rect(350, 700, 900, 724)[0], 350 + 168)
+        self.assertEqual(run_for_sleep(1.8, 1.8, 2), 0.05)
+        self.assertEqual(run_for_sleep(None, 1.2, 2), 0.1)
+        self.assertEqual(run_for_sleep(None, None, 2), 0.25)
 
     def test_dialog_and_missing_stdout(self):
         title = blocking_dialog_title(["Reports Uploading"])
@@ -69,6 +76,12 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertIn("Labcenter", body)
         self.assertIsNone(blocking_dialog_title(["Schematic Capture"]))
         self.assertEqual(_output_text(None), "")
+        strip = find_doc_tab_strip([
+            {"class": "LX_APPLN_DClkNoDC", "rect": (183, 181, 1884, 212), "text": ""},
+            {"class": "LX_APPLN_DClkNoDC", "rect": (10, 10, 40, 20), "text": ""},
+        ])
+        self.assertEqual(strip["rect"][0], 183)
+        self.assertEqual(schematic_tab_click_point(strip["rect"]), (263, 196))
         payload = prospice_timeout_payload(60, "PROSPICE banner\n", None)
         self.assertEqual(payload["status"], "prospice_timeout")
         self.assertIn("banner", payload["log_tail"])

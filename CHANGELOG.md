@@ -6,11 +6,12 @@
 
 Hardware retest of 1.0.3 on Proteus 8.16 SP3:
 
-- The simulation clock is OCR'd from a tight crop between `ANIMATING:`/`PAUSED:` and `(CPU`, binarized, padded, and upscaled 4x only for recognition. Saved PNGs stay at native size. Clock text that OCR reads as `O` or splits with spaces still parses. If the clock cannot be read, `proteus_run_for` pauses after the requested wall-clock seconds and reports `elapsed_source: wall_clock`.
+- The simulation clock is OCR'd from a crop that includes the `ANIMATING:`/`PAUSED:` label through the clock and stops before `(CPU`, binarized, padded, and upscaled 4x only for recognition. Saved PNGs stay at native size. An earlier inset cut off the leading clock digits. Clock text that OCR reads as `O` or splits with spaces still parses. If the clock cannot be read, `proteus_run_for` pauses after the requested wall-clock seconds measured from when the simulation is running, polling faster near the target, and reports `elapsed_source: wall_clock`.
 - Unannotated parts whose device name is plain `RES`, `SWITCH`, or `$IDC VOLTMETER` keep a ref of `{device}#{object_index}`. Only an empty or non-printable device is dropped.
 - `proteus_screenshot` no longer crashes when PowerShell returns no stdout (`PYTHONUTF8=1`).
 - `proteus_launch` returns `blocked_by_dialog` when the only window is Labcenter's report-upload prompt. `dismiss_dialogs` clicks No and does not tick Don't ask again.
-- `proteus_start_sim` selects the Schematic Capture tab by default (`auto_switch`). `wrong_tab` remains when that click does not change the view.
+- `proteus_start_sim` selects the Schematic Capture tab by default (`auto_switch`). On Proteus 8.16 the document strip is the untitled `LX_APPLN_DClkNoDC` control; the first tab is about 80 px from its left edge. `wrong_tab` remains when that click does not change the view.
+- `proteus_close` returns `blocked_by_dialog` when a known Labcenter modal is up, instead of `close_sent_still_open`.
 - `proteus_run_prospice` `timeout_seconds` is configurable. A timeout returns the log tail and taskkill's the process tree (`/T`).
 
 ## 1.0.3

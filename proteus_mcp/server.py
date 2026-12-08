@@ -264,10 +264,17 @@ def _status_bar_rect(main_hwnd):
     return left, top, right, bottom
 
 
+# The status strip starts at the message counter. On Proteus 8.16 an inset of
+# 168 px began inside the clock and cut off the leading digits. Start far enough
+# left to include the ANIMATING:/PAUSED: label, and stop around (CPU).
+_CLOCK_LABEL_INSET = 48
+_CLOCK_FIELD_WIDTH = 300
+
+
 def clock_field_rect(left, top, right, bottom):
-    """Tight crop of the hh:mm:ss field, right of ANIMATING: and left of (CPU)."""
-    clock_left = int(left) + 168
-    clock_right = min(int(right), int(left) + 360)
+    """Crop from the animation label through the clock, left of (CPU)."""
+    clock_left = int(left) + _CLOCK_LABEL_INSET
+    clock_right = min(int(right), clock_left + _CLOCK_FIELD_WIDTH)
     if clock_right <= clock_left + 24:
         clock_right = min(int(right), clock_left + 180)
     return clock_left, int(top) - 6, clock_right, int(bottom) + 6
@@ -618,6 +625,20 @@ def _click_button_named(hwnd, name):
     return False
 
 
+def _blocked_by_dialog(windows, pids):
+    dialog = _blocking_dialog(windows)
+    if not dialog:
+        return None
+    title, body = dialog
+    return {
+        "status": "blocked_by_dialog",
+        "dialog_title": title,
+        "dialog_text": body,
+        "pids": pids,
+        "remaining": [{"pid": window["pid"], "title": window["title"]} for window in windows],
+    }
+
+
 def _blocking_dialog(windows):
     for window in windows or []:
         title = window.get("title") or ""
@@ -764,6 +785,28 @@ def _view_kind(target):
     return kind, active, tab_hwnd, texts
 
 
+_DOC_TAB_CLASS = "LX_APPLN_DClkNoDC"
+_SCHEMATIC_TAB_INSET = 80
+
+
+def schematic_tab_click_point(rect):
+    """First document tab on the Proteus 8.16 strip. rect is (left, top, right, bottom)."""
+    left, top, right, bottom = rect
+    return int(left) + _SCHEMATIC_TAB_INSET, (int(top) + int(bottom)) // 2
+
+
+def find_doc_tab_strip(children):
+    """The wide untitled LX_APPLN_DClkNoDC bar. SysTabControl32 is not used on 8.16."""
+    strips = [child for child in children or [] if child.get("class") == _DOC_TAB_CLASS]
+    wide = [
+        child for child in strips
+        if (child["rect"][2] - child["rect"][0]) > 400 and (child["rect"][3] - child["rect"][1]) < 80
+    ]
+    if wide:
+        return max(wide, key=lambda child: child["rect"][2] - child["rect"][0])
+    return strips[0] if strips else None
+
+
 def _click_schematic_child(main_hwnd):
     for child in proteus_child_controls(main_hwnd):
         if _tab_kind(child.get("text") or "") != "schematic":
@@ -805,14 +848,25 @@ def _ensure_schematic_capture(target, auto_switch=True):
             break
     if not switched:
         switched = _click_schematic_child(target["hwnd"])
+    if not switched and IS_WINDOWS:
+        strip = find_doc_tab_strip(proteus_child_controls(target["hwnd"]))
+        if strip:
+            x, y = schematic_tab_click_point(strip["rect"])
+            send_mouse_click(x, y)
+            switched = True
     if switched:
         time.sleep(0.4)
-        kind, active, _tab_hwnd, _texts = _view_kind(target)
+        refreshed = target
+        for window in find_proteus_windows():
+            if window["hwnd"] == target["hwnd"]:
+                refreshed = dict(target)
+                refreshed["title"] = window["title"]
+                break
+        kind, active, _tab_hwnd, _texts = _view_kind(refreshed)
         if kind == "schematic":
-            updated = dict(target)
-            updated["title"] = active
-            updated["foreground"] = force_foreground(target["hwnd"])
-            return updated, None
+            refreshed["foreground"] = force_foreground(target["hwnd"])
+            return refreshed, None
+        target = refreshed
     if kind == "notes" or _tab_kind(active) == "notes":
         return None, {
             "status": "wrong_tab",
@@ -1104,11 +1158,20 @@ def tool_proteus_close(args):
     pids = sorted({window["pid"] for window in wins})
     if not wins and not force:
         return {"status": "not_running", "pids": []}
+    if not force:
+        blocked = _blocked_by_dialog(wins, pids)
+        if blocked:
+            return blocked
 
     for window in wins:
         user32.PostMessageW(window["hwnd"], WM_CLOSE, 0, 0)
     time.sleep(0.6)
-    remaining = _remaining_proteus()
+    remaining_windows = find_proteus_windows()
+    if not force:
+        blocked = _blocked_by_dialog(remaining_windows, pids)
+        if blocked:
+            return blocked
+    remaining = [{"pid": window["pid"], "title": window["title"]} for window in remaining_windows]
     if not remaining:
         return {"status": "closed", "pids": pids, "method": "WM_CLOSE"}
     if not force:
@@ -1321,6 +1384,22 @@ def run_for_elapsed(ocr_seconds, wall_seconds, target_seconds):
     return None, None
 
 
+def run_for_sleep(ocr_seconds, wall_seconds, target_seconds):
+    """Poll faster as the clock, or the wall-clock fallback, nears the target."""
+    remaining = None
+    if ocr_seconds is not None:
+        remaining = target_seconds - ocr_seconds
+    elif wall_seconds is not None:
+        remaining = target_seconds - wall_seconds
+    if remaining is None:
+        return 0.25
+    if remaining <= 0.4:
+        return 0.05
+    if remaining <= 1.0:
+        return 0.1
+    return 0.25
+
+
 def tool_proteus_run_for(args):
     """Start the simulation, wait until the status bar reaches N seconds, then pause.
 
@@ -1340,20 +1419,39 @@ def tool_proteus_run_for(args):
     if started.get("error") or started.get("state_after") != "running":
         return {"status": "run_not_confirmed", "start": started}
     deadline = time.time() + timeout
+    # Start when the simulation is already running, not when launch began.
     wall_started = time.time()
-    last = None
+    last = {"status_bar": started.get("status_bar"), "state": started.get("state_after")}
     while time.time() < deadline:
+        wall = time.time() - wall_started
+        ocr_elapsed = _elapsed_seconds((last or {}).get("status_bar"))
+        if ocr_elapsed is None and wall >= seconds:
+            paused = tool_proteus_pause_sim({})
+            return {
+                "status": "ran_and_paused",
+                "elapsed_seconds": wall,
+                "elapsed_source": "wall_clock",
+                "start": started,
+                "pause": paused,
+                "status_bar": None if not last else last.get("status_bar"),
+            }
         target = focus_proteus()
         if not target:
             return {"status": "proteus_disappeared", "start": started, "last": last}
         last = read_sim_state(target["hwnd"])
+        if last.get("state") == "running" and wall_started is None:
+            wall_started = time.time()
         ocr_elapsed = _elapsed_seconds(last.get("status_bar"))
         if ocr_elapsed is None and last.get("state") in ("running", "paused", "unknown"):
-            clock_text = ocr_clock_field(target["hwnd"])
-            ocr_elapsed = _elapsed_seconds(clock_text)
-            if ocr_elapsed is not None:
-                last["status_bar"] = clock_text
-        elapsed, source = run_for_elapsed(ocr_elapsed, time.time() - wall_started, seconds)
+            if wall_started is not None and time.time() - wall_started >= seconds:
+                ocr_elapsed = None
+            else:
+                clock_text = ocr_clock_field(target["hwnd"])
+                ocr_elapsed = _elapsed_seconds(clock_text)
+                if ocr_elapsed is not None:
+                    last["status_bar"] = clock_text
+        wall = 0 if wall_started is None else time.time() - wall_started
+        elapsed, source = run_for_elapsed(ocr_elapsed, wall, seconds)
         if source:
             paused = tool_proteus_pause_sim({})
             return {
@@ -1364,7 +1462,7 @@ def tool_proteus_run_for(args):
                 "pause": paused,
                 "status_bar": last.get("status_bar"),
             }
-        time.sleep(0.25)
+        time.sleep(run_for_sleep(ocr_elapsed, wall, seconds))
     return {"status": "timed_out", "start": started, "status_bar": None if not last else last.get("status_bar")}
 
 
