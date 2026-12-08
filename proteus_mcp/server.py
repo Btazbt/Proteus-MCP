@@ -17,8 +17,28 @@ from pathlib import Path
 
 try:
     from proteus_mcp.project_read import read_project
+    from proteus_mcp.clock_read import (
+        accept_monotonic,
+        calibrate_templates,
+        elapsed_seconds,
+        read_clock_glyphs,
+        reset_clock_monotonic,
+        run_control,
+        segment_glyphs,
+        strip_cursor_fields,
+    )
 except ImportError:  # running server.py as a loose file
     from project_read import read_project
+    from clock_read import (
+        accept_monotonic,
+        calibrate_templates,
+        elapsed_seconds,
+        read_clock_glyphs,
+        reset_clock_monotonic,
+        run_control,
+        segment_glyphs,
+        strip_cursor_fields,
+    )
 
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -287,13 +307,15 @@ def clock_field_rect(left, top, right, bottom, label=""):
     return clock_left, int(top) - 4, clock_right, int(bottom) + 4
 
 
-def _run_ocr_script(left, top, right, bottom, out, preprocess=False):
+def _run_ocr_script(left, top, right, bottom, out, preprocess=False, bits_only=False):
     if not os.path.exists(OCR_SCRIPT) or right <= left or bottom <= top:
         return 1, "", "empty crop"
     cmd = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", OCR_SCRIPT,
            "-L", str(int(left)), "-T", str(int(top)), "-R", str(int(right)), "-B", str(int(bottom)),
            "-Out", out]
-    if preprocess:
+    if bits_only:
+        cmd.append("-BitsOnly")
+    elif preprocess:
         cmd.append("-Preprocess")
     try:
         completed = subprocess.run(
@@ -333,20 +355,222 @@ def ocr_clock_field(main_hwnd, label=""):
     return text
 
 
+_STATUS_CLASSES = ("msctls_statusbar32", "statusbarwindow32", "statusbar")
+_CLOCK_TEMPLATES = {}
+_PAUSE_LATENCY = 0.30
+
+
+def _template_path():
+    return os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_clock_templates.json")
+
+
+def _load_clock_templates():
+    try:
+        with open(_template_path(), encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict):
+        _CLOCK_TEMPLATES.update({str(key): value for key, value in data.items() if isinstance(value, list)})
+
+
+_load_clock_templates()
+
+
+def _sb_gettext(hwnd, part):
+    """Read one status-bar part. SB_GETTEXT writes into the target process, so copy it back."""
+    if not IS_WINDOWS:
+        return None
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    access = 0x0008 | 0x0010 | 0x0020
+    handle = kernel32.OpenProcess(access, False, pid.value)
+    if not handle:
+        return None
+    kernel32.VirtualAllocEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD, wintypes.DWORD]
+    kernel32.VirtualAllocEx.restype = ctypes.c_void_p
+    kernel32.VirtualFreeEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wintypes.DWORD]
+    kernel32.ReadProcessMemory.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t)]
+    kernel32.ReadProcessMemory.restype = wintypes.BOOL
+    remote = None
+    try:
+        size = 512 * 2
+        remote = kernel32.VirtualAllocEx(handle, None, size, 0x1000, 0x04)
+        if not remote:
+            return None
+        user32.SendMessageW(hwnd, 0x040D, int(part), remote)  # SB_GETTEXTW
+        local = ctypes.create_unicode_buffer(512)
+        read = ctypes.c_size_t()
+        if not kernel32.ReadProcessMemory(handle, remote, local, size, ctypes.byref(read)):
+            return None
+        return local.value or None
+    except Exception:
+        return None
+    finally:
+        if remote:
+            kernel32.VirtualFreeEx(handle, remote, 0, 0x8000)
+        kernel32.CloseHandle(handle)
+
+
+def _statusbar_texts(hwnd):
+    count = int(user32.SendMessageW(hwnd, 0x0406, 0, 0) or 0)  # SB_GETPARTS
+    if count <= 0 or count > 32:
+        text = _window_text(hwnd)
+        return [text] if text else []
+    parts = []
+    for index in range(count):
+        text = _sb_gettext(hwnd, index)
+        if text:
+            parts.append(text)
+    return parts
+
+
+def _uia_texts(hwnd):
+    try:
+        from pywinauto import Application
+        window = Application(backend="uia").connect(handle=int(hwnd)).window(handle=int(hwnd))
+        texts = []
+        for descendant in window.descendants()[:80]:
+            name = descendant.window_text() or ""
+            if name:
+                texts.append(str(name))
+        return {"available": True, "backend": "pywinauto", "texts": texts}
+    except Exception as pywinauto_error:
+        pywinauto_note = str(pywinauto_error)
+    try:
+        import comtypes.client
+        uia = comtypes.client.CreateObject("UIAutomationClient.CUIAutomation", dynamic=True)
+        element = uia.ElementFromHandle(int(hwnd))
+        texts = []
+        walker = uia.RawViewWalker
+        child = walker.GetFirstChildElement(element)
+        seen = 0
+        while child is not None and seen < 40:
+            seen += 1
+            name = getattr(child, "CurrentName", "") or ""
+            if name:
+                texts.append(str(name))
+            child = walker.GetNextSiblingElement(child)
+        return {"available": True, "backend": "comtypes", "texts": texts}
+    except Exception as exc:
+        return {"available": False, "error": pywinauto_note, "comtypes_error": str(exc), "texts": []}
+
+
+def _clock_bits(main_hwnd, label=""):
+    if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
+        return None
+    left, top, right, bottom = _status_bar_rect(main_hwnd)
+    crop = clock_field_rect(left, top, right, bottom, label)
+    out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_clock.png")
+    code, text, _err = _run_ocr_script(*crop, out, preprocess=False, bits_only=True)
+    if code != 0 or not text.startswith("P1"):
+        return None
+    rows = []
+    for line in text.splitlines()[1:]:
+        line = line.strip()
+        if not line or " " in line or set(line) - {"0", "1"}:
+            continue
+        rows.append(line)
+    return rows or None
+
+
+def _template_clock(main_hwnd, label=""):
+    if not _CLOCK_TEMPLATES:
+        return None
+    rows = _clock_bits(main_hwnd, label)
+    if not rows:
+        return None
+    seconds = read_clock_glyphs(rows, _CLOCK_TEMPLATES)
+    if seconds is None:
+        return None
+    whole = int(seconds)
+    frac = int(round((seconds - whole) * 1_000_000))
+    hours, rem = divmod(whole, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{frac:06d}"
+
+
+def _native_status_text(main_hwnd):
+    found = []
+    for child in proteus_child_controls(main_hwnd):
+        class_name = (child.get("class") or "").lower()
+        plain = child.get("text") or ""
+        status_class = any(name in class_name for name in _STATUS_CLASSES)
+        looks_like_status = any(word in plain.upper() for word in ("ANIMATING", "PAUSED", "MESSAGE"))
+        if status_class:
+            for text in _statusbar_texts(child["hwnd"]):
+                if text and text not in found:
+                    found.append(text)
+        if looks_like_status and plain and plain not in found:
+            found.append(plain)
+    if not found:
+        return None
+    return " | ".join(found)
+
+
+def _automation_status_text(main_hwnd):
+    info = _uia_texts(main_hwnd)
+    found = []
+    for text in info.get("texts") or []:
+        upper = text.upper()
+        if any(word in upper for word in ("ANIMATING", "PAUSED", "MESSAGE")) and text not in found:
+            found.append(text)
+    if not found:
+        return None
+    return " | ".join(found)
+
+
+def _acquire_status_text(main_hwnd):
+    """Win32 status text, then UI Automation, then glyph templates, then Windows OCR."""
+    if not IS_WINDOWS:
+        return None, "unavailable"
+    native = _native_status_text(main_hwnd)
+    if native and elapsed_seconds(native) is not None:
+        return native, "status_text"
+    automated = _automation_status_text(main_hwnd)
+    if automated and elapsed_seconds(automated) is not None:
+        return automated, "ui_automation"
+    label = native or automated
+    templated = _template_clock(main_hwnd, label or "")
+    if templated and label:
+        return f"{label} {templated}", "template"
+    if templated:
+        return templated, "template"
+    if label and classify_status_bar(label)[0] != "unknown":
+        return label, "status_text" if native else "ui_automation"
+    ocr = ocr_status_bar(main_hwnd)
+    if ocr:
+        return ocr, "ocr"
+    return None, "custom_drawn"
+
+
 def read_sim_state(main_hwnd):
     """Read the animation status from the Proteus status bar.
 
     Proteus shows 'ANIMATING: <time>' while running, 'PAUSED: <time>' while paused, and neither
-    when stopped (after a stop it shows 'VSM debugging session has ended.'). The status bar is
-    custom-drawn, so its text is read with Windows OCR.
+    when stopped (after a stop it shows 'VSM debugging session has ended.'). The bar is often
+    custom-drawn, so Win32 text and glyph templates are tried before Windows OCR.
 
-    Returns dict: state = running | paused | stopped | unknown, the OCR text, message count.
+    Returns dict: state = running | paused | stopped | unknown, the status text, message count.
     """
-    text = ocr_status_bar(main_hwnd)
-    if text is None:
-        return {"state": "unknown", "status_bar": None, "message_count": None}
+    text, source = _acquire_status_text(main_hwnd)
+    text = strip_cursor_fields(text) if text else text
+    if not text:
+        return {
+            "state": "unknown",
+            "status_bar": None,
+            "message_count": None,
+            "text_source": source,
+            "clock_seconds": None,
+        }
     state, message_count = classify_status_bar(text)
-    return {"state": state, "status_bar": text, "message_count": message_count}
+    return {
+        "state": state,
+        "status_bar": text,
+        "message_count": message_count,
+        "text_source": source,
+        "clock_seconds": accept_monotonic(elapsed_seconds(text)),
+    }
 
 
 def classify_status_bar(text):
@@ -1334,94 +1558,104 @@ def tool_proteus_read_messages(args):
         "state": state["state"],
         "status_bar": state["status_bar"],
         "message_count": state["message_count"],
+        "text_source": state.get("text_source"),
+        "clock_seconds": state.get("clock_seconds"),
         "target_window": target["title"],
-        "note": "The message count is the number OCR reads before the word Message. The message body list is not a separate Proteus text control.",
+        "note": "Cursor x/y readouts are removed. text_source says whether the text came from the status control, glyph templates, or OCR.",
     }
 
 
-_SIM_CLOCK = re.compile(
-    r"(?:ANIMATING|PAUSED)\s*:\s*(.{0,48})",
-    re.I,
-)
-_CLOCK_HMS = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?")
-_CLOCK_MS = re.compile(r"(?<!\d:)(\d{1,2}):(\d{2})\.(\d{2,})")
-_CLOCK_S = re.compile(r"(?<!\d)(\d{1,2})\.(\d{4,})")
-_CLOCK_GROUPS = re.compile(r"(\d{2})(\d{2})\s+(\d{2})\s+(\d{4,})")
-# Windows OCR reads the hh:mm zeros as letters ("coco" for "00:00").
-_OCR_DIGIT = str.maketrans({
-    "o": "0", "O": "0", "c": "0", "C": "0", "D": "0", "Q": "0",
-    "l": "1", "I": "1", "|": "1", "i": "1",
-    "S": "5", "s": "5",
-    "B": "8",
-    "Z": "2", "z": "2",
-    "g": "9",
-})
-# Pause itself takes about this long; fire the wall-clock fallback early so the
-# on-screen sim clock lands near the requested second.
-_WALL_PAUSE_LEAD_S = 0.35
+def tool_proteus_probe_status_bar(args):
+    """Dump how the status bar can be read, so a hardware test can see which method works."""
+    if not IS_WINDOWS:
+        return {"error": "Only supported on Windows.", "custom_drawn": None}
+    target, err = _prepare("probe")
+    if err:
+        return err
+    children = []
+    status_parts = []
+    for child in proteus_child_controls(target["hwnd"]):
+        if len(children) < 80:
+            children.append({
+                "hwnd": child["hwnd"],
+                "class": child.get("class"),
+                "text": child.get("text") or "",
+                "rect": list(child["rect"]),
+            })
+        class_name = (child.get("class") or "").lower()
+        if any(name in class_name for name in _STATUS_CLASSES):
+            status_parts.append({
+                "hwnd": child["hwnd"],
+                "class": child.get("class"),
+                "wm_gettext": child.get("text") or "",
+                "sb_gettext": _statusbar_texts(child["hwnd"]),
+            })
+    uia = _uia_texts(target["hwnd"])
+    native = _native_status_text(target["hwnd"])
+    got_text = bool(native) or bool(uia.get("texts")) or any(
+        part.get("sb_gettext") or part.get("wm_gettext") for part in status_parts
+    )
+    return {
+        "target_window": target["title"],
+        "children": children,
+        "statusbar_controls": status_parts,
+        "uia": uia,
+        "native_text": strip_cursor_fields(native) if native else None,
+        "templates_loaded": sorted(_CLOCK_TEMPLATES.keys()),
+        "custom_drawn": not got_text,
+        "note": (
+            "At least one method returned text."
+            if got_text else
+            "No Win32 or UI Automation text was found. Proteus draws this status bar itself."
+        ),
+    }
 
 
-def _clock_seconds(hours, minutes, seconds, frac=""):
-    if hours > 99 or minutes > 59 or seconds >= 60:
-        return None
-    if frac:
-        seconds += float("0." + frac[:6])
-    return hours * 3600 + minutes * 60 + seconds
-
-
-def _clock_chunk(text):
-    match = _SIM_CLOCK.search(text or "")
-    chunk = match.group(1) if match else (text or "")
-    return re.split(r"[\(\{]\s*CPU", chunk, maxsplit=1, flags=re.I)[0]
+def tool_proteus_calibrate_clock(args):
+    """Learn digit glyphs from the clock crop. The on-screen clock must show `known`."""
+    if not IS_WINDOWS:
+        return {"error": "Only supported on Windows."}
+    known = (args or {}).get("known") or "00:00:00.000000"
+    target, err = _prepare("calibrate")
+    if err:
+        return err
+    rows = _clock_bits(target["hwnd"], known)
+    if not rows:
+        return {"error": "Could not capture a binarized clock crop.", "known": known}
+    templates = calibrate_templates(rows, known)
+    if not templates:
+        return {
+            "error": "Glyph count does not match the known clock text. The status bar is probably still custom-drawn and the crop includes more than the digits.",
+            "known": known,
+            "glyph_rows": len(rows),
+            "glyph_count": len(segment_glyphs(rows)),
+        }
+    _CLOCK_TEMPLATES.clear()
+    _CLOCK_TEMPLATES.update(templates)
+    try:
+        with open(_template_path(), "w", encoding="utf-8") as handle:
+            json.dump(templates, handle)
+    except OSError:
+        pass
+    return {"status": "calibrated", "known": known, "glyphs": sorted(templates.keys()), "saved": _template_path()}
 
 
 def _elapsed_seconds(status_bar):
-    """Seconds from the simulation clock, tolerating Windows OCR letter substitutions.
-
-    A bare digit run such as '450000' is not a clock. 'coco 03 400000' is
-    00:00:03.400000. Hours may be missing ('mm:ss.ffffff' or 'ss.ffffff').
-    """
-    if not status_bar:
-        return None
-    chunk = _clock_chunk(status_bar)
-    norm = chunk.translate(_OCR_DIGIT)
-    squeezed = norm
-    while True:
-        nxt = re.sub(r"(?<=[\d:])\s+(?=[\d:.])", "", squeezed)
-        if nxt == squeezed:
-            break
-        squeezed = nxt
-    match = _CLOCK_HMS.search(squeezed)
-    if match:
-        return _clock_seconds(int(match.group(1)), int(match.group(2)), int(match.group(3)), match.group(4) or "")
-    match = _CLOCK_MS.search(squeezed)
-    if match:
-        return _clock_seconds(0, int(match.group(1)), int(match.group(2)), match.group(3))
-    match = _CLOCK_S.search(squeezed)
-    if match:
-        return _clock_seconds(0, 0, int(match.group(1)), match.group(2))
-    spaced = re.sub(r"[^0-9]+", " ", norm).strip()
-    match = _CLOCK_GROUPS.search(spaced)
-    if match:
-        return _clock_seconds(int(match.group(1)), int(match.group(2)), int(match.group(3)), match.group(4))
-    digits = re.sub(r"\D", "", norm)
-    if re.fullmatch(r"\d{12,}", digits or ""):
-        return _clock_seconds(int(digits[0:2]), int(digits[2:4]), int(digits[4:6]), digits[6:])
-    return None
+    return elapsed_seconds(status_bar)
 
 
-def run_for_elapsed(ocr_seconds, wall_seconds, target_seconds, lead=_WALL_PAUSE_LEAD_S):
-    """Prefer the status-bar clock. Wall time pauses slightly early to cover the pause key."""
-    if ocr_seconds is not None:
-        if ocr_seconds >= target_seconds:
-            return ocr_seconds, "ocr"
+def run_for_elapsed(clock_seconds, wall_seconds, target_seconds):
+    """Use a real clock when it reaches the target. Otherwise note that wall time is approximate."""
+    if clock_seconds is not None:
+        if clock_seconds >= target_seconds:
+            return clock_seconds, "clock"
         return None, None
-    if wall_seconds >= max(0.05, target_seconds - lead):
-        return wall_seconds, "wall_clock"
+    if wall_seconds >= target_seconds:
+        return wall_seconds, "wall_clock_approximate"
     return None, None
 
 
-def run_for_sleep(ocr_seconds, wall_seconds, target_seconds, lead=_WALL_PAUSE_LEAD_S):
+def run_for_sleep(ocr_seconds, wall_seconds, target_seconds, lead=0.0):
     """Poll faster as the clock, or the early wall-clock fallback, nears the target."""
     remaining = None
     if ocr_seconds is not None:
@@ -1442,6 +1676,7 @@ def tool_proteus_run_for(args):
 
     Uses the existing F12 and Pause tools. It does not change their key chords.
     """
+    global _PAUSE_LATENCY
     try:
         seconds = float(args.get("seconds"))
     except (TypeError, ValueError):
@@ -1456,55 +1691,69 @@ def tool_proteus_run_for(args):
     if started.get("error") or started.get("state_after") != "running":
         return {"status": "run_not_confirmed", "start": started}
     deadline = time.time() + timeout
-    # Start when the simulation is already running, not when launch began.
     wall_started = time.time()
-    last = {"status_bar": started.get("status_bar"), "state": started.get("state_after")}
+    reset_clock_monotonic()
+    last = {"status_bar": strip_cursor_fields(started.get("status_bar")), "state": started.get("state_after"), "clock_seconds": _elapsed_seconds(started.get("status_bar")), "text_source": "start"}
     ocr_raw = []
-    if started.get("status_bar"):
-        ocr_raw.append(started["status_bar"])
+    if last.get("status_bar"):
+        ocr_raw.append(last["status_bar"])
 
-    def _finish(elapsed, source, paused):
-        return {
-            "status": "ran_and_paused",
-            "elapsed_seconds": elapsed,
-            "elapsed_source": source,
-            "ocr_text": " | ".join(ocr_raw)[-800:],
-            "start": started,
-            "pause": paused,
-            "status_bar": None if not last else last.get("status_bar"),
-        }
+    def _remember(text):
+        cleaned = strip_cursor_fields(text) if text else ""
+        if cleaned:
+            ocr_raw.append(cleaned)
+        return cleaned
 
     while time.time() < deadline:
-        wall = time.time() - wall_started
-        if _elapsed_seconds((last or {}).get("status_bar")) is None:
-            elapsed, source = run_for_elapsed(None, wall, seconds)
-            if source:
-                return _finish(elapsed, source, tool_proteus_pause_sim({}))
         target = focus_proteus()
         if not target:
             return {"status": "proteus_disappeared", "start": started, "last": last, "ocr_text": " | ".join(ocr_raw)[-800:]}
         last = read_sim_state(target["hwnd"])
-        if last.get("status_bar"):
-            ocr_raw.append(last["status_bar"])
-        ocr_elapsed = _elapsed_seconds(last.get("status_bar"))
-        if ocr_elapsed is None and last.get("state") in ("running", "paused", "unknown"):
-            if time.time() - wall_started < max(0.05, seconds - _WALL_PAUSE_LEAD_S):
-                clock_text = ocr_clock_field(target["hwnd"], last.get("status_bar") or "")
-                if clock_text:
-                    ocr_raw.append(clock_text)
-                ocr_elapsed = _elapsed_seconds(clock_text)
-                if ocr_elapsed is not None:
-                    last["status_bar"] = clock_text
+        _remember(last.get("status_bar"))
+        clock = last.get("clock_seconds")
+        if clock is None and last.get("text_source") == "ocr":
+            clock_text = ocr_clock_field(target["hwnd"], last.get("status_bar") or "")
+            _remember(clock_text)
+            clock = accept_monotonic(_elapsed_seconds(clock_text))
+        phase = run_control(clock, seconds, _PAUSE_LATENCY)
         wall = time.time() - wall_started
-        elapsed, source = run_for_elapsed(ocr_elapsed, wall, seconds)
-        if source:
-            return _finish(elapsed, source, tool_proteus_pause_sim({}))
-        time.sleep(run_for_sleep(ocr_elapsed, wall, seconds))
+        if phase == "pause":
+            before = clock
+            paused = tool_proteus_pause_sim({})
+            after = read_sim_state(target["hwnd"])
+            measured = None
+            if before is not None and after.get("clock_seconds") is not None:
+                measured = max(0.0, after["clock_seconds"] - before)
+                _PAUSE_LATENCY = measured
+            return {
+                "status": "ran_and_paused",
+                "elapsed_seconds": before if before is not None else wall,
+                "elapsed_source": last.get("text_source") or "clock",
+                "pause_latency_seconds": measured,
+                "ocr_text": " | ".join(ocr_raw)[-800:],
+                "start": started,
+                "pause": paused,
+                "status_bar": last.get("status_bar"),
+            }
+        if phase == "no_clock" and wall >= seconds:
+            return {
+                "status": "ran_and_paused",
+                "elapsed_seconds": wall,
+                "elapsed_source": "wall_clock_approximate",
+                "approximate": True,
+                "note": "No status-bar clock was read. Elapsed time is wall-clock and approximate.",
+                "ocr_text": " | ".join(ocr_raw)[-800:],
+                "start": started,
+                "pause": tool_proteus_pause_sim({}),
+                "status_bar": last.get("status_bar"),
+            }
+        time.sleep(0.05 if phase == "poll" else 0.2)
     return {
         "status": "timed_out",
         "start": started,
         "status_bar": None if not last else last.get("status_bar"),
         "ocr_text": " | ".join(ocr_raw)[-800:],
+        "elapsed_source": "wall_clock_approximate" if last.get("clock_seconds") is None else last.get("text_source"),
     }
 
 
@@ -1804,6 +2053,27 @@ TOOLS = [
             "required": []
         },
         "handler": tool_proteus_read_messages,
+    },
+    {
+        "name": "proteus_probe_status_bar",
+        "description": "Dump child window classes and any status-bar text from Win32 and UI Automation. Does not send keys. Use this to see whether Proteus exposes the status bar or draws it itself.",
+        "inputSchema": {"type": "object", "properties": {}, "required": []},
+        "handler": tool_proteus_probe_status_bar,
+    },
+    {
+        "name": "proteus_calibrate_clock",
+        "description": "Learn the simulation-clock glyphs from the current clock crop. The on-screen clock must show the known text, default 00:00:00.000000.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "known": {
+                    "type": "string",
+                    "description": "Exact clock text on screen. Default 00:00:00.000000."
+                }
+            },
+            "required": []
+        },
+        "handler": tool_proteus_calibrate_clock,
     },
     {
         "name": "proteus_run_for",

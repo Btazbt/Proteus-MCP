@@ -1,6 +1,7 @@
 # Capture a screen rectangle and OCR it with Windows.Media.Ocr. Prints the recognized text.
 # -Out is always the native-size capture. -Preprocess binarizes, pads, and upscales 4x in a temp file for OCR only.
-param([int]$L, [int]$T, [int]$R, [int]$B, [string]$Out, [switch]$Preprocess, [int]$Scale = 4)
+# -BitsOnly prints a P1 bitmap of the native binarized crop and does not call OCR.
+param([int]$L, [int]$T, [int]$R, [int]$B, [string]$Out, [switch]$Preprocess, [switch]$BitsOnly, [int]$Scale = 4)
 Add-Type -AssemblyName System.Drawing
 $w = $R - $L; $h = $B - $T
 if ($w -lt 1 -or $h -lt 1) { exit 2 }
@@ -49,6 +50,33 @@ function New-OcrBitmap($source, $scale) {
     return $out
 }
 
+if ($BitsOnly) {
+    $sw = $bmp.Width; $sh = $bmp.Height
+    $sum = [int64]0
+    $lums = New-Object 'int[]' ($sw * $sh)
+    for ($y = 0; $y -lt $sh; $y++) {
+        for ($x = 0; $x -lt $sw; $x++) {
+            $c = $bmp.GetPixel($x, $y)
+            $lum = [int](0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
+            $lums[$y * $sw + $x] = $lum
+            $sum += $lum
+        }
+    }
+    $mean = $sum / [Math]::Max($sw * $sh, 1)
+    $bmp.Dispose()
+    Write-Output "P1"
+    Write-Output "$sw $sh"
+    for ($y = 0; $y -lt $sh; $y++) {
+        $row = @()
+        for ($x = 0; $x -lt $sw; $x++) {
+            $ink = $lums[$y * $sw + $x]
+            if ($mean -lt 140) { $ink = 255 - $ink }
+            $row += $(if ($ink -lt 150) { "1" } else { "0" })
+        }
+        Write-Output ($row -join "")
+    }
+    exit 0
+}
 if ($Preprocess) {
     if ($Scale -lt 3) { $Scale = 4 }
     $big = New-OcrBitmap $bmp $Scale

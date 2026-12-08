@@ -4,6 +4,14 @@ import json
 import os
 import unittest
 
+from proteus_mcp.clock_read import (
+    accept_monotonic,
+    calibrate_templates,
+    read_clock_glyphs,
+    reset_clock_monotonic,
+    run_control,
+    strip_cursor_fields,
+)
 from proteus_mcp.server import (
     _elapsed_seconds,
     _output_text,
@@ -60,15 +68,19 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertAlmostEqual(_elapsed_seconds("00:00:02.400000"), 2.4)
         self.assertAlmostEqual(_elapsed_seconds("coco 03 400000"), 3.4)
         self.assertAlmostEqual(_elapsed_seconds("ssage(s) | PAUSED: coco 03 400000"), 3.4)
-        self.assertAlmostEqual(_elapsed_seconds("03.400000"), 3.4)
+        self.assertIsNone(_elapsed_seconds("03.400000"))
         self.assertIsNone(_elapsed_seconds("450000"))
         self.assertIsNone(_elapsed_seconds("ANIMATING: 450000 {CPU load"))
+        self.assertAlmostEqual(_elapsed_seconds("PAUSED. CO.CO 03.CCCCCO"), 3.0)
+        self.assertNotEqual(_elapsed_seconds("PAUSED. CO.CO 03.CCCCCO"), 0.0003)
+        self.assertIsNone(_elapsed_seconds("PAUSED: CO.CO 02 50 nnnn"))
+        self.assertIsNone(_elapsed_seconds("00.0003.000000"))
         self.assertLess(_elapsed_seconds("ANIMATING: 00:00:01.65"), 2)
-        self.assertEqual(run_for_elapsed(None, 2.1, 2), (2.1, "wall_clock"))
-        self.assertEqual(run_for_elapsed(None, 1.7, 2)[1], "wall_clock")
+        self.assertEqual(run_for_elapsed(None, 2.1, 2), (2.1, "wall_clock_approximate"))
+        self.assertEqual(run_for_elapsed(None, 1.7, 2), (None, None))
         self.assertEqual(run_for_elapsed(None, 1.0, 2), (None, None))
         self.assertEqual(run_for_elapsed(1.65, 17, 2)[1], None)
-        self.assertEqual(run_for_elapsed(29.9, 2, 2), (29.9, "ocr"))
+        self.assertEqual(run_for_elapsed(29.9, 2, 2), (29.9, "clock"))
         paused = clock_field_rect(350, 700, 900, 724, "PAUSED: 00:00:03.400000")
         animating = clock_field_rect(350, 700, 900, 724, "ANIMATING:")
         self.assertLess(paused[0], animating[0])
@@ -133,6 +145,44 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertIn("error", tool_proteus_wait_sim({"state": "sideways"}))
         self.assertIn("error", tool_proteus_run_for({}))
         self.assertIn("error", tool_proteus_read_project({}))
+
+    def test_cursor_fields_are_stripped(self):
+        raw = "0 2 Message(s) | PAUSED: 00:00:03.000000 | x: | -800.0 y: | +4100.0"
+        cleaned = strip_cursor_fields(raw)
+        self.assertNotIn("x:", cleaned.lower())
+        self.assertNotIn("-800.0", cleaned)
+        self.assertIn("PAUSED: 00:00:03.000000", cleaned)
+        self.assertAlmostEqual(_elapsed_seconds(cleaned), 3.0)
+
+    def test_run_control_coasts_then_pauses_on_the_clock(self):
+        self.assertEqual(run_control(None, 10, 0.3), "no_clock")
+        self.assertEqual(run_control(1.0, 10, 0.3), "coast")
+        self.assertEqual(run_control(9.0, 10, 0.3), "poll")
+        self.assertEqual(run_control(9.8, 10, 0.3), "pause")
+
+    def test_clock_reading_must_stay_monotonic(self):
+        reset_clock_monotonic()
+        self.assertEqual(accept_monotonic(1.0), 1.0)
+        self.assertIsNone(accept_monotonic(0.4))
+        self.assertEqual(accept_monotonic(0.1), 0.1)
+
+    def test_glyph_calibration_reads_the_known_clock(self):
+        font = {
+            "0": ["111", "101", "101", "111"],
+            ":": ["010", "000", "010", "000"],
+            ".": ["000", "000", "000", "010"],
+        }
+        gap = "0"
+        rows = [""] * 4
+        for char in "00:00:00.000000":
+            glyph = font[char]
+            for y, row in enumerate(rows):
+                rows[y] = row + gap + glyph[y]
+        rows = [row[1:] for row in rows]
+        templates = calibrate_templates(rows, "00:00:00.000000")
+        self.assertEqual(sorted(templates), [".", "0", ":"])
+        self.assertEqual(read_clock_glyphs(rows, templates), 0.0)
+        self.assertIsNone(calibrate_templates(rows, "00:00:01"))
 
     def test_start_pause_stop_chords_unchanged(self):
         with open("proteus_mcp/server.py", encoding="utf-8") as handle:
