@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.3
+
+### Fixed
+
+Hardware test on Proteus 8.16 SP3:
+
+- The status-bar crop starts at the right edge of the Animation `ToolbarWindow32` (about x=346), so the `N Message(s)` counter is in the image.
+- Simulation time is the `hh:mm:ss` clock after `ANIMATING:` or `PAUSED:`. CPU load and cursor coordinates are ignored. `proteus_run_for` compares that clock with the requested seconds.
+- `proteus_pause_sim` sends Pause while running and F12 while paused. A successful resume returns `resumed`.
+- From the paused state, `proteus_stop_sim` clicks the Stop button before Shift+Pause.
+- Simulation keys check the document tab. Project Notes returns `wrong_tab` unless the Schematic Capture tab can be selected.
+- Components with no reference are dropped. CDB pin lookup skips indexes outside 0..65535 and ignores `OverflowError`.
+- Parts whose instance is only in the device name (`RES#63`, `SWITCH#2`, `$IVOLTMETER#1`) are kept. `TERMINAL LABEL` text names the net (`110AC+`, `110AC-`, `110VAC_In`).
+- `ocr_region.ps1` writes the requested PNG at 1x and OCRs a temporary 3x copy.
+- ProSPICE `MODELS` prefers `ProgramData\\...\\MODELS` and falls back to `<install>\\DATA\\MODELS`. `#X:` log lines are fatal. Exit code 0 with no new results file reports `no results were produced`.
+
 ## 1.0.2
 
 ### Fixed

@@ -19,7 +19,7 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.2 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.3 is the maintained line in this repository.
 
 Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz). The Python reader in this repository is separate from that project.
 
@@ -161,12 +161,12 @@ Labcenter's VSM manual: **PAUSE pauses, SHIFT+PAUSE stops**.
 | Key | Effect | Status bar | Reported state |
 | --- | --- | --- | --- |
 | F12 | Start or resume | `ANIMATING: <time>` | `running` |
-| Pause | Pause (Pause again resumes) | `PAUSED: <time>` | `paused` |
-| Shift+Pause | Stop | `VSM debugging session has ended.` | `stopped` |
+| Pause | Pause while running. F12 resumes a paused simulation | `PAUSED: <time>` or `ANIMATING: <time>` | `paused` or `running` |
+| Shift+Pause | Stop while running. A paused simulation is stopped with the Stop button | `VSM debugging session has ended.` | `stopped` |
 
 Chords are sent with `SendInput` and scan codes. The server attaches to the Proteus UI thread (`AttachThreadInput`) before it brings the schematic forward, so the keys land in Proteus.
 
-If Shift+Pause leaves the simulation running, `proteus_stop_sim` clicks the Stop button on the Animation toolbar (Run, Advance, Pause, Stop).
+If Shift+Pause leaves a running simulation going, `proteus_stop_sim` clicks the Stop button on the Animation toolbar (Run, Advance, Pause, Stop). A paused simulation is stopped with that button first. The status clock is `hh:mm:ss` after `ANIMATING:` or `PAUSED:`. Simulation keys require the Schematic Capture tab; Project Notes returns `wrong_tab`.
 
 The status bar is custom-drawn. [`proteus_mcp/ocr_region.ps1`](proteus_mcp/ocr_region.ps1) captures that rectangle, scales it up, and reads it with Windows.Media.Ocr. The server looks for the script beside `server.py`, then in the older location three directories above `server.py`. `ANIMATING` means running, `PAUSED` means paused, and any other recognized text means stopped. A leading `N Message` count is returned as `message_count`. Empty text, or a missing helper, yields `unknown`, and the tool status stays unverified (`start_sent_not_verified`, `pause_sent_unverified`, or `stop_sent_unverified`).
 

@@ -5,7 +5,7 @@ import struct
 import unittest
 import zipfile
 
-from proteus_mcp.project_read import parse_dsn, read_project
+from proteus_mcp.project_read import _cdb_pins, parse_dsn, read_project
 
 
 def _i32(value):
@@ -74,6 +74,70 @@ def _synthetic_dsn():
     return blob, wire_at
 
 
+def _bare_wire():
+    return (
+        b"\x00" * 23
+        + b"\x02\x7fWIRE\x00"
+        + struct.pack("<HH", 0, 2)
+        + struct.pack("<ii", 0, 0)
+        + struct.pack("<ii", 254000, 0)
+    )
+
+
+def _component_body(device, props="{TOL=1%}", ident=None, value=None):
+    labels = b""
+    if ident is not None:
+        labels += _label("COMPONENT ID", ident)
+    if value is not None:
+        labels += _label("COMPONENT VALUE", value)
+    labels += _label("PROPERTIES", props)
+    body = struct.pack("<i", len(props)) + struct.pack("<H", 1) + _pstr(device)
+    body += struct.pack("<iiii", 10, 20, 0, 7) + struct.pack("<ii", 0, 0) + b"\x00" + _i32(0)
+    return labels + body
+
+
+def _section_blob(objects, sheet="Root"):
+    prefix = b"ISIS SCHEMATIC FILE\x1a" + b"\x00" * 16
+    section = b"ISIS CIRCUIT FILE\x1a" + b"\x00" * 8 + b"OBJECT DATA\x00"
+    section_at = len(prefix) + 4
+    object_at = section_at + len(section)
+    trailer_at = object_at + len(objects)
+    blob = prefix + struct.pack("<i", trailer_at) + section + objects
+    blob += _pstr(sheet) + struct.pack("<i", section_at)
+    return blob, object_at
+
+
+def _dsn_with_terminal(name):
+    wire = _bare_wire()
+    comp = _component_body("RES", ident="R1", value="10k")
+    term = _label("TERMINAL LABEL", name) + struct.pack("<i", 0)
+    objects = wire + comp + term
+    blob, object_at = _section_blob(objects)
+    wire_at = object_at
+    pin_at = object_at + len(wire) + len(comp) - 4
+    term_at = object_at + len(objects) - 4
+    blob = blob[:pin_at] + struct.pack("<i", wire_at) + blob[pin_at + 4:]
+    blob = blob[:term_at] + struct.pack("<i", wire_at) + blob[term_at + 4:]
+    return blob
+
+
+def _dsn_device_only(device):
+    wire = _bare_wire()
+    comp = _component_body(device, props="")
+    objects = wire + comp
+    blob, object_at = _section_blob(objects)
+    pin_at = object_at + len(objects) - 4
+    return blob[:pin_at] + struct.pack("<i", object_at) + blob[pin_at + 4:]
+
+
+def _zip_bytes(dsn):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("PROJECT.XML", b'<TIMESTAMP RELEASE="8.16"/>')
+        archive.writestr("ROOT.DSN", dsn)
+    return buffer.getvalue()
+
+
 def _cdb():
     ref, value, device, package = b"R1", b"10k", b"RES", b"AXIAL"
     pin_list = struct.pack("<I", 7) + bytes([len(ref)]) + ref + struct.pack("<I", 1)
@@ -123,6 +187,22 @@ class ProjectReadTests(unittest.TestCase):
         self.assertEqual(report["bom"][0]["qty"], 1)
         self.assertEqual(report["firmware_files"], ["FIRMWARE/blink/main.ino"])
         self.assertIn("Fretzzz/proteus-mcp", report["format_credit"])
+
+    def test_terminal_label_names_the_net(self):
+        blob = _dsn_with_terminal("110AC+")
+        parsed = parse_dsn(blob)
+        self.assertEqual(parsed["terminals"][0]["name"], "110AC+")
+        report = read_project(self._write(_zip_bytes(blob)))
+        self.assertEqual(report["nets"][0]["name"], "110AC+")
+        self.assertIn("110AC+", report["nets"][0]["pins"])
+
+    def test_unannotated_instance_and_negative_index(self):
+        blob = _dsn_device_only("RES#63")
+        parsed = parse_dsn(blob)
+        self.assertEqual([part["ref"] for part in parsed["components"]], ["RES#63"])
+        self.assertEqual(_cdb_pins(b"", -5, "R1", 1), [])
+        self.assertEqual(_cdb_pins(b"", 0x10000, "R1", 1), [])
+        self.assertEqual(_cdb_pins(b"", 1, "", 1), [])
 
     def test_missing_and_plain_zip(self):
         self.assertIn("error", read_project("no-such-file.pdsprj"))

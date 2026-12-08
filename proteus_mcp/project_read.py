@@ -298,9 +298,15 @@ def _components(buf, section, labels, wire_offsets, warnings):
             warnings.append(f"component {device} pin table does not line up with wires")
             refs = [ref if valid(ref) else 0 for ref in refs]
         text_of = {item["kind"]: item["text"] for item in chain}
+        ref = (text_of.get("COMPONENT ID") or "").strip()
+        if not _valid_ref(ref):
+            ref = _instance_ref(device)
+        if not _valid_ref(ref):
+            warnings.append(f"dropped component with no reference ({device!r})")
+            continue
         components.append({
             "sheet": section["index"],
-            "ref": text_of.get("COMPONENT ID") or "",
+            "ref": ref,
             "value": text_of.get("COMPONENT VALUE") or "",
             "device": device,
             "x": _i32(buf, record_at),
@@ -313,11 +319,50 @@ def _components(buf, section, labels, wire_offsets, warnings):
     return components
 
 
+def _valid_ref(ref):
+    if not isinstance(ref, str):
+        return False
+    text = ref.strip()
+    if not text or len(text) > 80:
+        return False
+    return all(32 <= ord(ch) < 127 for ch in text)
+
+
+def _instance_ref(device):
+    """Unannotated parts keep their instance in the device name, like RES#63."""
+    if not _valid_ref(device):
+        return ""
+    if re.search(r"#\d+$", device.strip()):
+        return device.strip()
+    return ""
+
+
+def _index_in_range(object_index):
+    try:
+        value = int(object_index)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if value < 0 or value > 0xFFFF:
+        return None
+    return value
+
+
 def _cdb_pins(cdb, object_index, ref, pin_count):
-    ref_bytes = ref.encode("latin-1")
+    if not _valid_ref(ref):
+        return []
+    value = _index_in_range(object_index)
+    if value is None:
+        return []
+    try:
+        ref_bytes = ref.encode("latin-1")
+    except UnicodeEncodeError:
+        return []
     if len(ref_bytes) > 255:
         return []
-    key = object_index.to_bytes(4, "little") + bytes([len(ref_bytes)]) + ref_bytes
+    try:
+        key = value.to_bytes(4, "little") + bytes([len(ref_bytes)]) + ref_bytes
+    except OverflowError:
+        return []
     pos = 0
     while True:
         found = cdb.find(key, pos)
@@ -371,6 +416,43 @@ def _cdb_part(cdb, ref, value, device):
         return {"package": package[0], "properties_text": text, "properties": _parse_properties(text)}
 
 
+def _symbol_before(buf, label_start):
+    for gap in (6, 0):
+        end = label_start - gap
+        for length in range(1, 64):
+            start = end - length - 1
+            if start < 1 or buf[start] != length or buf[start + 1] != 0x24:
+                continue
+            name = buf[start + 1:end].decode("latin-1", "replace")
+            if name.startswith("$") and all(32 <= ord(ch) < 127 for ch in name):
+                return name
+    return ""
+
+
+def _terminals(buf, labels, wire_offsets, sheet):
+    """TERMINAL LABEL text is the net name Proteus shows for that wire."""
+    found = []
+    for label in labels:
+        if label["kind"] != "TERMINAL LABEL":
+            continue
+        slot = label["end"]
+        wire = _i32(buf, slot) if _in_bounds(buf, slot, 4) else 0
+        if wire not in wire_offsets:
+            continue
+        name = (label["text"] or "").strip()
+        symbol = _symbol_before(buf, label["offset"])
+        if not name:
+            upper = symbol.upper()
+            if "GROUND" in upper:
+                name = "GND"
+            elif "POWER" in upper:
+                name = "VCC"
+        if not name:
+            continue
+        found.append({"sheet": sheet, "name": name, "wire": wire, "symbol": symbol})
+    return found
+
+
 def parse_dsn(buf):
     warnings = []
     if not buf.startswith(b"ISIS SCHEMATIC FILE"):
@@ -379,17 +461,20 @@ def parse_dsn(buf):
     components = []
     wires = []
     junctions = []
+    terminals = []
     for section in sections:
         section_wires, offsets = _wire_records(buf, section, warnings)
         labels = _labels(buf, section)
         wires.extend(section_wires)
         components.extend(_components(buf, section, labels, offsets, warnings))
         junctions.extend(_junctions(buf, section, offsets))
+        terminals.extend(_terminals(buf, labels, offsets, section["index"]))
     return {
         "sections": sections,
         "components": components,
         "wires": wires,
         "junctions": junctions,
+        "terminals": terminals,
         "warnings": warnings,
     }
 
@@ -443,6 +528,9 @@ def _build_nets(parsed, cdb):
         groups.add(wire["offset"])
         if wire["label"]:
             wire_name[wire["offset"]] = wire["label"]
+    for terminal in parsed.get("terminals", []):
+        if terminal.get("wire") and terminal.get("name"):
+            wire_name.setdefault(terminal["wire"], terminal["name"])
     for refs in parsed.get("junctions", []):
         live = [ref for ref in refs if ref]
         for ref in live[1:]:
@@ -482,6 +570,15 @@ def _build_nets(parsed, cdb):
             if not slot["name"]:
                 slot["name"] = fallback
             slot["pins"].append(f"{component['ref']}.{pin['name'] or pin['number']}")
+    for terminal in parsed.get("terminals", []):
+        if not terminal.get("wire") or not terminal.get("name"):
+            continue
+        root = groups.find(terminal["wire"])
+        slot = nets.setdefault(root, {"name": terminal["name"], "pins": []})
+        if not slot["name"]:
+            slot["name"] = terminal["name"]
+        if terminal["name"] not in slot["pins"]:
+            slot["pins"].append(terminal["name"])
     named_nets = []
     for index, (root, slot) in enumerate(nets.items(), start=1):
         named_nets.append({
