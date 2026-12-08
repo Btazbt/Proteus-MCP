@@ -25,7 +25,10 @@ try:
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
+        step_remainder,
         strip_cursor_fields,
+        WALL_LEAD_S,
+        wall_pause_due,
     )
 except ImportError:  # running server.py as a loose file
     from project_read import read_project
@@ -37,7 +40,10 @@ except ImportError:  # running server.py as a loose file
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
+        step_remainder,
         strip_cursor_fields,
+        WALL_LEAD_S,
+        wall_pause_due,
     )
 
 IS_WINDOWS = platform.system() == "Windows"
@@ -357,7 +363,9 @@ def ocr_clock_field(main_hwnd, label=""):
 
 _STATUS_CLASSES = ("msctls_statusbar32", "statusbarwindow32", "statusbar")
 _CLOCK_TEMPLATES = {}
-_PAUSE_LATENCY = 0.30
+_PAUSE_LATENCY = WALL_LEAD_S
+# None until the first probe or read. False means Proteus is custom-drawing the bar.
+_DIRECT_STATUS = None
 
 
 def _template_path():
@@ -520,16 +528,24 @@ def _automation_status_text(main_hwnd):
     return " | ".join(found)
 
 
-def _acquire_status_text(main_hwnd):
-    """Win32 status text, then UI Automation, then glyph templates, then Windows OCR."""
+def _acquire_status_text(main_hwnd, allow_ocr=True):
+    """Glyph templates, then Windows OCR. Win32 and UI Automation are skipped once unavailable."""
+    global _DIRECT_STATUS
     if not IS_WINDOWS:
         return None, "unavailable"
-    native = _native_status_text(main_hwnd)
-    if native and elapsed_seconds(native) is not None:
-        return native, "status_text"
-    automated = _automation_status_text(main_hwnd)
-    if automated and elapsed_seconds(automated) is not None:
-        return automated, "ui_automation"
+    native = None
+    automated = None
+    if _DIRECT_STATUS is not False:
+        native = _native_status_text(main_hwnd)
+        if native and elapsed_seconds(native) is not None:
+            _DIRECT_STATUS = True
+            return native, "status_text"
+        automated = _automation_status_text(main_hwnd)
+        if automated and elapsed_seconds(automated) is not None:
+            _DIRECT_STATUS = True
+            return automated, "ui_automation"
+        if not native and not automated:
+            _DIRECT_STATUS = False
     label = native or automated
     templated = _template_clock(main_hwnd, label or "")
     if templated and label:
@@ -538,13 +554,15 @@ def _acquire_status_text(main_hwnd):
         return templated, "template"
     if label and classify_status_bar(label)[0] != "unknown":
         return label, "status_text" if native else "ui_automation"
+    if not allow_ocr:
+        return None, "custom_drawn"
     ocr = ocr_status_bar(main_hwnd)
     if ocr:
         return ocr, "ocr"
     return None, "custom_drawn"
 
 
-def read_sim_state(main_hwnd):
+def read_sim_state(main_hwnd, allow_ocr=True):
     """Read the animation status from the Proteus status bar.
 
     Proteus shows 'ANIMATING: <time>' while running, 'PAUSED: <time>' while paused, and neither
@@ -553,7 +571,7 @@ def read_sim_state(main_hwnd):
 
     Returns dict: state = running | paused | stopped | unknown, the status text, message count.
     """
-    text, source = _acquire_status_text(main_hwnd)
+    text, source = _acquire_status_text(main_hwnd, allow_ocr=allow_ocr)
     text = strip_cursor_fields(text) if text else text
     if not text:
         return {
@@ -1138,12 +1156,14 @@ def tool_proteus_start_sim(args):
     if err:
         return err
     before = _sim_snapshot(target)
+    key_sent_at = time.time()
     sent, total = send_chord([], VK_F12)
     after = _wait_for_state(target, {"running"})
     return {
         "status": "simulation_running" if after["state"] == "running" else "start_sent_not_verified",
         "action": "sent_F12",
         "events_sent": f"{sent}/{total}",
+        "key_sent_at": key_sent_at,
         "foreground": bool(target.get("foreground")),
         "state_before": before["state"],
         "state_after": after["state"],
@@ -1228,19 +1248,29 @@ def tool_proteus_pause_sim(_args):
     """Pause a running simulation with Pause, or resume a paused one with F12.
 
     Proteus does not toggle on Pause. Pause pauses, and F12 resumes.
+    assume_running skips the status read before the key so the sim does not
+    keep going through another OCR pass.
     """
+    if not isinstance(_args, dict):
+        _args = {}
     target, err = _prepare("pause", require_schematic=True)
     if err:
         return err
-    before = _sim_snapshot(target)
+    if _args.get("assume_running"):
+        before = {"state": "running", "status_bar": None, "message_count": None}
+    else:
+        before = _sim_snapshot(target)
     plan = pause_plan(before["state"])
+    latency = None
     if plan["vk"] == "F12":
         sent, total = send_chord([], VK_F12)
         after = _wait_for_state(target, {plan["wanted"]})
         status = plan["success"] if after["state"] == plan["wanted"] else "resume_sent_unverified"
     else:
+        key_at = time.time()
         sent, total = send_chord([], VK_PAUSE)
         time.sleep(0.5)
+        latency = round(time.time() - key_at, 3)
         after = _sim_snapshot(target)
         if after["state"] == plan["wanted"]:
             status = plan["success"]
@@ -1249,7 +1279,7 @@ def tool_proteus_pause_sim(_args):
         else:
             status = "simulation_" + after["state"]
     action = plan["action"]
-    return {
+    result = {
         "status": status,
         "action": action,
         "events_sent": f"{sent}/{total}",
@@ -1260,6 +1290,9 @@ def tool_proteus_pause_sim(_args):
         "message_count": after["message_count"],
         "target_window": target["title"],
     }
+    if latency is not None:
+        result["pause_latency_seconds"] = latency
+    return result
 
 
 STOP_BUTTON_FRACTION = 0.83  # measured: Stop icon centre ~x=320 in animation toolbar 194..346
@@ -1567,6 +1600,7 @@ def tool_proteus_read_messages(args):
 
 def tool_proteus_probe_status_bar(args):
     """Dump how the status bar can be read, so a hardware test can see which method works."""
+    global _DIRECT_STATUS
     if not IS_WINDOWS:
         return {"error": "Only supported on Windows.", "custom_drawn": None}
     target, err = _prepare("probe")
@@ -1595,6 +1629,7 @@ def tool_proteus_probe_status_bar(args):
     got_text = bool(native) or bool(uia.get("texts")) or any(
         part.get("sb_gettext") or part.get("wm_gettext") for part in status_parts
     )
+    _DIRECT_STATUS = bool(got_text)
     return {
         "target_window": target["title"],
         "children": children,
@@ -1603,10 +1638,11 @@ def tool_proteus_probe_status_bar(args):
         "native_text": strip_cursor_fields(native) if native else None,
         "templates_loaded": sorted(_CLOCK_TEMPLATES.keys()),
         "custom_drawn": not got_text,
+        "direct_read": "available" if got_text else "unavailable",
         "note": (
             "At least one method returned text."
             if got_text else
-            "No Win32 or UI Automation text was found. Proteus draws this status bar itself."
+            "Direct status-bar reads are unavailable. Proteus draws this status bar itself."
         ),
     }
 
@@ -1622,13 +1658,15 @@ def tool_proteus_calibrate_clock(args):
     rows = _clock_bits(target["hwnd"], known)
     if not rows:
         return {"error": "Could not capture a binarized clock crop.", "known": known}
-    templates = calibrate_templates(rows, known)
+    templates, info = calibrate_templates(rows, known)
     if not templates:
         return {
-            "error": "Glyph count does not match the known clock text. The status bar is probably still custom-drawn and the crop includes more than the digits.",
+            "error": "Glyph count does not match the known clock text. The crop may still include more than the digits.",
             "known": known,
             "glyph_rows": len(rows),
-            "glyph_count": len(segment_glyphs(rows)),
+            "rows_trimmed": info["rows_trimmed"],
+            "cols_trimmed": info["cols_trimmed"],
+            "glyph_count": info["glyph_count"],
         }
     _CLOCK_TEMPLATES.clear()
     _CLOCK_TEMPLATES.update(templates)
@@ -1637,20 +1675,27 @@ def tool_proteus_calibrate_clock(args):
             json.dump(templates, handle)
     except OSError:
         pass
-    return {"status": "calibrated", "known": known, "glyphs": sorted(templates.keys()), "saved": _template_path()}
+    return {
+        "status": "calibrated",
+        "known": known,
+        "glyphs": sorted(templates.keys()),
+        "rows_trimmed": info["rows_trimmed"],
+        "cols_trimmed": info["cols_trimmed"],
+        "saved": _template_path(),
+    }
 
 
 def _elapsed_seconds(status_bar):
     return elapsed_seconds(status_bar)
 
 
-def run_for_elapsed(clock_seconds, wall_seconds, target_seconds):
-    """Use a real clock when it reaches the target. Otherwise note that wall time is approximate."""
+def run_for_elapsed(clock_seconds, wall_seconds, target_seconds, lead=WALL_LEAD_S):
+    """Use a real clock when it reaches the target. Wall time pauses lead seconds early."""
     if clock_seconds is not None:
         if clock_seconds >= target_seconds:
             return clock_seconds, "clock"
         return None, None
-    if wall_seconds >= target_seconds:
+    if wall_pause_due(wall_seconds, target_seconds, lead):
         return wall_seconds, "wall_clock_approximate"
     return None, None
 
@@ -1691,7 +1736,8 @@ def tool_proteus_run_for(args):
     if started.get("error") or started.get("state_after") != "running":
         return {"status": "run_not_confirmed", "start": started}
     deadline = time.time() + timeout
-    wall_started = time.time()
+    # Count from the F12 key, including the time start spent confirming ANIMATING.
+    wall_started = started.get("key_sent_at") or time.time()
     reset_clock_monotonic()
     last = {"status_bar": strip_cursor_fields(started.get("status_bar")), "state": started.get("state_after"), "clock_seconds": _elapsed_seconds(started.get("status_bar")), "text_source": "start"}
     ocr_raw = []
@@ -1704,11 +1750,65 @@ def tool_proteus_run_for(args):
             ocr_raw.append(cleaned)
         return cleaned
 
+    def _wall():
+        return time.time() - wall_started
+
+    def _pause_now():
+        global _PAUSE_LATENCY
+        paused = tool_proteus_pause_sim({"assume_running": True})
+        measured = paused.get("pause_latency_seconds")
+        if isinstance(measured, (int, float)) and 0 < measured < 1.5:
+            _PAUSE_LATENCY = measured
+        return paused
+
+    def _step_if_short(hwnd, paused):
+        """Resume in short steps when a real clock shows the early pause was short."""
+        after = read_sim_state(hwnd)
+        _remember(after.get("status_bar"))
+        clock = after.get("clock_seconds")
+        if step_remainder(clock, seconds, _PAUSE_LATENCY) != "resume":
+            return paused, after, clock
+        tool_proteus_pause_sim({})
+        for _step in range(8):
+            if time.time() >= deadline:
+                break
+            time.sleep(0.08)
+            after = read_sim_state(hwnd, allow_ocr=not _CLOCK_TEMPLATES)
+            _remember(after.get("status_bar"))
+            clock = after.get("clock_seconds")
+            if step_remainder(clock, seconds, 0.12) != "resume":
+                break
+        return _pause_now(), after, clock
+
+    def _done(paused, after, clock, source):
+        approximate = clock is None
+        return {
+            "status": "ran_and_paused",
+            "elapsed_seconds": clock if clock is not None else _wall(),
+            "elapsed_source": source if clock is not None else "wall_clock_approximate",
+            "approximate": approximate,
+            "pause_latency_seconds": _PAUSE_LATENCY,
+            "note": "No status-bar clock was read. Elapsed time is wall-clock and approximate; the pause was sent early by the measured key delay." if approximate else None,
+            "ocr_text": " | ".join(ocr_raw)[-800:],
+            "start": started,
+            "pause": paused,
+            "status_bar": None if not after else after.get("status_bar"),
+        }
+
     while time.time() < deadline:
         target = focus_proteus()
         if not target:
             return {"status": "proteus_disappeared", "start": started, "last": last, "ocr_text": " | ".join(ocr_raw)[-800:]}
-        last = read_sim_state(target["hwnd"])
+        # No direct text and no glyph templates: do not OCR on every tick.
+        # Those reads were letting the sim run about a second past the target.
+        if _DIRECT_STATUS is False and not _CLOCK_TEMPLATES:
+            if wall_pause_due(_wall(), seconds, _PAUSE_LATENCY):
+                paused, after, clock = _step_if_short(target["hwnd"], _pause_now())
+                return _done(paused, after, clock, after.get("text_source") if after else None)
+            remaining = (seconds - _PAUSE_LATENCY) - _wall()
+            time.sleep(0.05 if remaining < 0.4 else 0.1)
+            continue
+        last = read_sim_state(target["hwnd"], allow_ocr=not _CLOCK_TEMPLATES)
         _remember(last.get("status_bar"))
         clock = last.get("clock_seconds")
         if clock is None and last.get("text_source") == "ocr":
@@ -1716,38 +1816,20 @@ def tool_proteus_run_for(args):
             _remember(clock_text)
             clock = accept_monotonic(_elapsed_seconds(clock_text))
         phase = run_control(clock, seconds, _PAUSE_LATENCY)
-        wall = time.time() - wall_started
+        if phase == "no_clock" and wall_pause_due(_wall(), seconds, _PAUSE_LATENCY):
+            phase = "pause"
         if phase == "pause":
             before = clock
-            paused = tool_proteus_pause_sim({})
+            paused = _pause_now()
             after = read_sim_state(target["hwnd"])
-            measured = None
             if before is not None and after.get("clock_seconds") is not None:
-                measured = max(0.0, after["clock_seconds"] - before)
-                _PAUSE_LATENCY = measured
-            return {
-                "status": "ran_and_paused",
-                "elapsed_seconds": before if before is not None else wall,
-                "elapsed_source": last.get("text_source") or "clock",
-                "pause_latency_seconds": measured,
-                "ocr_text": " | ".join(ocr_raw)[-800:],
-                "start": started,
-                "pause": paused,
-                "status_bar": last.get("status_bar"),
-            }
-        if phase == "no_clock" and wall >= seconds:
-            return {
-                "status": "ran_and_paused",
-                "elapsed_seconds": wall,
-                "elapsed_source": "wall_clock_approximate",
-                "approximate": True,
-                "note": "No status-bar clock was read. Elapsed time is wall-clock and approximate.",
-                "ocr_text": " | ".join(ocr_raw)[-800:],
-                "start": started,
-                "pause": tool_proteus_pause_sim({}),
-                "status_bar": last.get("status_bar"),
-            }
-        time.sleep(0.05 if phase == "poll" else 0.2)
+                delta = max(0.0, after["clock_seconds"] - before)
+                if delta < 1.5:
+                    _PAUSE_LATENCY = delta
+            paused, after, clock = _step_if_short(target["hwnd"], paused)
+            source = "clock" if before is not None else (after.get("text_source") if after else None)
+            return _done(paused, after, clock if clock is not None else before, source)
+        time.sleep(0.05 if phase == "poll" else 0.15)
     return {
         "status": "timed_out",
         "start": started,

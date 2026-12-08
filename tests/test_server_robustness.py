@@ -10,7 +10,11 @@ from proteus_mcp.clock_read import (
     read_clock_glyphs,
     reset_clock_monotonic,
     run_control,
+    segment_glyphs,
+    step_remainder,
     strip_cursor_fields,
+    trim_solid_borders,
+    wall_pause_due,
 )
 from proteus_mcp.server import (
     _elapsed_seconds,
@@ -77,8 +81,10 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertIsNone(_elapsed_seconds("00.0003.000000"))
         self.assertLess(_elapsed_seconds("ANIMATING: 00:00:01.65"), 2)
         self.assertEqual(run_for_elapsed(None, 2.1, 2), (2.1, "wall_clock_approximate"))
-        self.assertEqual(run_for_elapsed(None, 1.7, 2), (None, None))
+        self.assertEqual(run_for_elapsed(None, 1.4, 2)[1], "wall_clock_approximate")
         self.assertEqual(run_for_elapsed(None, 1.0, 2), (None, None))
+        self.assertTrue(wall_pause_due(1.4, 2, 0.6))
+        self.assertFalse(wall_pause_due(1.2, 2, 0.6))
         self.assertEqual(run_for_elapsed(1.65, 17, 2)[1], None)
         self.assertEqual(run_for_elapsed(29.9, 2, 2), (29.9, "clock"))
         paused = clock_field_rect(350, 700, 900, 724, "PAUSED: 00:00:03.400000")
@@ -153,12 +159,18 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertNotIn("-800.0", cleaned)
         self.assertIn("PAUSED: 00:00:03.000000", cleaned)
         self.assertAlmostEqual(_elapsed_seconds(cleaned), 3.0)
+        self.assertEqual(strip_cursor_fields("PAUSED: 00:00:02.000000 y:"), "PAUSED: 00:00:02.000000")
+        self.assertEqual(strip_cursor_fields("0 2 Message(s) | ANIMATING: 00:00:01.00 | y:"), "0 2 Message(s) | ANIMATING: 00:00:01.00")
+        self.assertFalse(strip_cursor_fields("ANIMATING: 00:00:01.00 | x:").endswith("x:"))
 
     def test_run_control_coasts_then_pauses_on_the_clock(self):
         self.assertEqual(run_control(None, 10, 0.3), "no_clock")
         self.assertEqual(run_control(1.0, 10, 0.3), "coast")
         self.assertEqual(run_control(9.0, 10, 0.3), "poll")
         self.assertEqual(run_control(9.8, 10, 0.3), "pause")
+        self.assertEqual(step_remainder(None, 2, 0.6), "hold")
+        self.assertEqual(step_remainder(1.2, 2, 0.6), "resume")
+        self.assertEqual(step_remainder(1.5, 2, 0.6), "hold")
 
     def test_clock_reading_must_stay_monotonic(self):
         reset_clock_monotonic()
@@ -179,10 +191,21 @@ class StatusAndArgsTests(unittest.TestCase):
             for y, row in enumerate(rows):
                 rows[y] = row + gap + glyph[y]
         rows = [row[1:] for row in rows]
-        templates = calibrate_templates(rows, "00:00:00.000000")
+        templates, info = calibrate_templates(rows, "00:00:00.000000")
+        self.assertEqual(info["rows_trimmed"], 0)
         self.assertEqual(sorted(templates), [".", "0", ":"])
         self.assertEqual(read_clock_glyphs(rows, templates), 0.0)
-        self.assertIsNone(calibrate_templates(rows, "00:00:01"))
+        self.assertIsNone(calibrate_templates(rows, "00:00:01")[0])
+        banded = [row + "00" for row in rows]
+        banded.append("1" * len(banded[0]))
+        banded.append("1" * len(banded[0]))
+        self.assertEqual(len(segment_glyphs(banded, trim=False)), 1)
+        trimmed, rows_trimmed, _cols = trim_solid_borders(banded)
+        self.assertEqual(rows_trimmed, 2)
+        self.assertGreater(len(segment_glyphs(trimmed, trim=False)), 1)
+        learned, border_info = calibrate_templates(banded, "00:00:00.000000")
+        self.assertEqual(border_info["rows_trimmed"], 2)
+        self.assertEqual(read_clock_glyphs(banded, learned), 0.0)
 
     def test_start_pause_stop_chords_unchanged(self):
         with open("proteus_mcp/server.py", encoding="utf-8") as handle:

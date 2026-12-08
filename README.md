@@ -145,7 +145,7 @@ Tool results are JSON objects. Failures use an `error` string.
 | `proteus_read_messages` | none | status-bar text, animation state, and the message count. Cursor x/y readouts are removed. Does not send keys |
 | `proteus_probe_status_bar` | none | child-window classes plus Win32 and UI Automation text, so a hardware test can see whether the status bar is a real control or custom-drawn |
 | `proteus_calibrate_clock` | `known` (optional, default `00:00:00.000000`) | learn digit glyphs from the current clock crop for later template matching |
-| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool, coasts to about 87% of `seconds`, then pauses when the sim clock reaches the target minus the measured pause latency. Without a clock, wall time is reported as approximate |
+| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool, coasts to about 87% of `seconds`, then pauses when the sim clock reaches the target minus the measured pause latency. Without a clock, wall time starts at the F12 key and pauses about 0.6 s early; the result is labeled approximate |
 | `proteus_screenshot` | `output_path` (optional PNG path) | `saved` and the PNG path, plus the OCR text of that capture |
 
 `proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.

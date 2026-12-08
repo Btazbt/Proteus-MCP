@@ -13,6 +13,12 @@ _CURSOR = re.compile(
     re.I,
 )
 _CURSOR_Y = re.compile(r"(?:\|\s*)?y\s*:\s*\|?\s*[+-]?\d+(?:\.\d+)?", re.I)
+# A coordinate label left behind after the number is dropped, such as a trailing "y:".
+_STRAY_AXIS = re.compile(r"(?:\s*\|\s*)?(?:\b[xy]\s*:\s*(?:\|\s*)?)+$", re.I)
+# Pause-key delay seen on Proteus 8.16 when no sim clock is available.
+# The wall fallback pauses this early so the sim does not run on for another second.
+WALL_LEAD_S = 0.6
+_BORDER_INK = 0.85
 _OCR_DIGIT = str.maketrans({
     "o": "0", "O": "0", "c": "0", "C": "0", "D": "0", "Q": "0",
     "l": "1", "I": "1", "|": "1", "i": "1",
@@ -47,7 +53,9 @@ def strip_cursor_fields(text):
         return text
     cleaned = _CURSOR.sub(" ", text)
     cleaned = _CURSOR_Y.sub(" ", cleaned)
+    cleaned = _STRAY_AXIS.sub("", cleaned)
     cleaned = re.sub(r"(?:\s*\|\s*){2,}", " | ", cleaned)
+    cleaned = re.sub(r"(?:\s*\|\s*)+$", "", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned)
     return cleaned.strip(" |")
 
@@ -102,8 +110,67 @@ def run_control(clock, target, latency):
     return "coast"
 
 
-def segment_glyphs(rows):
+def wall_pause_due(wall, target, lead=WALL_LEAD_S):
+    """True when wall time has reached the target minus the pause-key lead."""
+    if wall is None:
+        return False
+    return wall >= max(0.05, target - max(0.0, lead))
+
+
+def step_remainder(clock, target, latency):
+    """After an early pause, resume only when a real clock is still short of the target."""
+    if clock is None:
+        return "hold"
+    if clock + max(0.05, latency) >= target:
+        return "hold"
+    return "resume"
+
+
+def _solid_fraction(bits):
+    if not bits:
+        return 0.0
+    return sum(bit == "1" for bit in bits) / len(bits)
+
+
+def trim_solid_borders(rows, ratio=_BORDER_INK):
+    """Drop edge rows and thick edge columns that are nearly solid ink.
+
+    A status-bar border along the bottom joins every glyph into one component.
+    A single solid column is left alone so a digit stem is not peeled off.
+    Returns (rows, rows_trimmed, cols_trimmed).
+    """
+    if not rows or not rows[0]:
+        return [], 0, 0
+    width = min(len(row) for row in rows)
+    kept = [row[:width] for row in rows]
+    removed_rows = 0
+    while kept and (_solid_fraction(kept[0]) >= ratio or _solid_fraction(kept[-1]) >= ratio):
+        if _solid_fraction(kept[0]) >= ratio:
+            kept = kept[1:]
+            removed_rows += 1
+            continue
+        kept = kept[:-1]
+        removed_rows += 1
+    removed_cols = 0
+    if not kept:
+        return [], removed_rows, 0
+
+    def solid_col(index):
+        return _solid_fraction("".join(row[index] for row in kept)) >= ratio
+
+    while len(kept[0]) >= 2 and solid_col(0) and solid_col(1):
+        kept = [row[1:] for row in kept]
+        removed_cols += 1
+    while len(kept[0]) >= 2 and solid_col(len(kept[0]) - 1) and solid_col(len(kept[0]) - 2):
+        kept = [row[:-1] for row in kept]
+        removed_cols += 1
+    return kept, removed_rows, removed_cols
+
+
+def segment_glyphs(rows, trim=True):
     """Split a binarized image (rows of '0'/'1', 1 = ink) into glyphs on empty columns."""
+    if trim:
+        rows, _rows_trimmed, _cols_trimmed = trim_solid_borders(rows)
     if not rows or not rows[0]:
         return []
     width = len(rows[0])
@@ -174,11 +241,21 @@ def read_clock_glyphs(rows, templates):
 
 
 def calibrate_templates(rows, known="00:00:00.000000"):
-    """Build a char -> glyph map when the crop shows exactly `known`."""
-    glyphs = segment_glyphs(rows)
+    """Build a char -> glyph map when the crop shows exactly `known`.
+
+    Returns (templates or None, info). info['rows_trimmed'] counts solid border
+    rows removed before the glyphs were split.
+    """
+    trimmed, rows_trimmed, cols_trimmed = trim_solid_borders(rows)
+    glyphs = segment_glyphs(trimmed, trim=False)
+    info = {
+        "rows_trimmed": rows_trimmed,
+        "cols_trimmed": cols_trimmed,
+        "glyph_count": len(glyphs),
+    }
     if len(glyphs) != len(known):
-        return None
+        return None, info
     templates = {}
     for glyph, char in zip(glyphs, known):
         templates[char] = ["".join(row) for row in glyph]
-    return templates
+    return templates, info
