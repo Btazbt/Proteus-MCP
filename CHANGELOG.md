@@ -6,7 +6,7 @@
 
 Hardware retest of 1.0.3 on Proteus 8.16 SP3:
 
-- The simulation clock is OCR'd from a crop that includes the `ANIMATING:`/`PAUSED:` label through the clock and stops before `(CPU`, binarized, padded, and upscaled 4x only for recognition. Saved PNGs stay at native size. An earlier inset cut off the leading clock digits. Clock text that OCR reads as `O` or splits with spaces still parses. If the clock cannot be read, `proteus_run_for` pauses after the requested wall-clock seconds measured from when the simulation is running, polling faster near the target, and reports `elapsed_source: wall_clock`.
+- The simulation clock crop is only the digits, from the end of `ANIMATING:`/`PAUSED:` up to `(CPU` or `{CPU`. OCR upscales that crop 4x with bicubic, then binarizes it so the digits are dark on white. Saved PNGs stay at native size. The parser maps `o/O/c/C/D/Q` to 0 and the other usual letter/digit mixups, and accepts `coco 03 400000` as `00:00:03.400000`. A bare fragment such as `450000` is ignored. If the clock still cannot be read, `proteus_run_for` pauses about 0.35 s early on wall time so the on-screen clock lands near the target, and the result includes `elapsed_source` plus the raw `ocr_text`.
 - Unannotated parts whose device name is plain `RES`, `SWITCH`, or `$IDC VOLTMETER` keep a ref of `{device}#{object_index}`. Only an empty or non-printable device is dropped.
 - `proteus_screenshot` no longer crashes when PowerShell returns no stdout (`PYTHONUTF8=1`).
 - `proteus_launch` returns `blocked_by_dialog` when the only window is Labcenter's report-upload prompt. `dismiss_dialogs` clicks No and does not tick Don't ask again.

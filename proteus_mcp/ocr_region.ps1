@@ -11,40 +11,42 @@ $bmp.Save($Out, [System.Drawing.Imaging.ImageFormat]::Png)
 $g.Dispose()
 
 function New-OcrBitmap($source, $scale) {
+    # Grayscale, upscale with bicubic so digit holes survive, then threshold
+    # so the glyphs are black on white. The caller's PNG stays at native size.
     $sw = $source.Width; $sh = $source.Height
     $sum = [int64]0
-    $lums = New-Object 'int[]' ($sw * $sh)
+    $gray = New-Object System.Drawing.Bitmap $sw, $sh
     for ($y = 0; $y -lt $sh; $y++) {
         for ($x = 0; $x -lt $sw; $x++) {
             $c = $source.GetPixel($x, $y)
             $lum = [int](0.299 * $c.R + 0.587 * $c.G + 0.114 * $c.B)
-            $lums[$y * $sw + $x] = $lum
+            $gray.SetPixel($x, $y, [System.Drawing.Color]::FromArgb($lum, $lum, $lum))
             $sum += $lum
         }
     }
     $mean = $sum / [Math]::Max($sw * $sh, 1)
+    if ($scale -lt 3) { $scale = 4 }
+    $bigW = $sw * $scale; $bigH = $sh * $scale
+    $scaled = New-Object System.Drawing.Bitmap $bigW, $bigH
+    $gs = [System.Drawing.Graphics]::FromImage($scaled)
+    $gs.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $gs.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $gs.DrawImage($gray, 0, 0, $bigW, $bigH)
+    $gs.Dispose(); $gray.Dispose()
     $pad = 16
-    $bw = $sw + (2 * $pad); $bh = $sh + (2 * $pad)
-    $binary = New-Object System.Drawing.Bitmap $bw, $bh
-    $bg = [System.Drawing.Graphics]::FromImage($binary)
+    $out = New-Object System.Drawing.Bitmap ($bigW + (2 * $pad)), ($bigH + (2 * $pad))
+    $bg = [System.Drawing.Graphics]::FromImage($out)
     $bg.Clear([System.Drawing.Color]::White)
-    for ($y = 0; $y -lt $sh; $y++) {
-        for ($x = 0; $x -lt $sw; $x++) {
-            $ink = $lums[$y * $sw + $x]
+    for ($y = 0; $y -lt $bigH; $y++) {
+        for ($x = 0; $x -lt $bigW; $x++) {
+            $ink = $scaled.GetPixel($x, $y).R
             if ($mean -lt 140) { $ink = 255 - $ink }
-            $v = $(if ($ink -lt 160) { 0 } else { 255 })
-            $binary.SetPixel($x + $pad, $y + $pad, [System.Drawing.Color]::FromArgb($v, $v, $v))
+            $v = $(if ($ink -lt 150) { 0 } else { 255 })
+            $out.SetPixel($x + $pad, $y + $pad, [System.Drawing.Color]::FromArgb($v, $v, $v))
         }
     }
-    $bg.Dispose()
-    if ($scale -lt 1) { $scale = 1 }
-    $big = New-Object System.Drawing.Bitmap ($bw * $scale), ($bh * $scale)
-    $g2 = [System.Drawing.Graphics]::FromImage($big)
-    $g2.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::NearestNeighbor
-    $g2.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::Half
-    $g2.DrawImage($binary, 0, 0, $bw * $scale, $bh * $scale)
-    $g2.Dispose(); $binary.Dispose()
-    return $big
+    $bg.Dispose(); $scaled.Dispose()
+    return $out
 }
 
 if ($Preprocess) {

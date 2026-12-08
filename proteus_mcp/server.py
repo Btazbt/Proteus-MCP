@@ -264,20 +264,27 @@ def _status_bar_rect(main_hwnd):
     return left, top, right, bottom
 
 
-# The status strip starts at the message counter. On Proteus 8.16 an inset of
-# 168 px began inside the clock and cut off the leading digits. Start far enough
-# left to include the ANIMATING:/PAUSED: label, and stop around (CPU).
-_CLOCK_LABEL_INSET = 48
-_CLOCK_FIELD_WIDTH = 300
+# Pixels from the status-strip left to the first clock digit, just after the
+# animation label, with a few pixels of margin. ANIMATING: is wider than PAUSED:.
+_CLOCK_INSET_PAUSED = 100
+_CLOCK_INSET_ANIMATING = 124
+_CLOCK_FIELD_WIDTH = 200
 
 
-def clock_field_rect(left, top, right, bottom):
-    """Crop from the animation label through the clock, left of (CPU)."""
-    clock_left = int(left) + _CLOCK_LABEL_INSET
+def clock_field_rect(left, top, right, bottom, label=""):
+    """Crop only the time text: after ANIMATING:/PAUSED: and before (CPU or {CPU."""
+    upper = (label or "").upper()
+    if "PAUSED" in upper:
+        inset = _CLOCK_INSET_PAUSED
+    elif "ANIMATING" in upper:
+        inset = _CLOCK_INSET_ANIMATING
+    else:
+        inset = _CLOCK_INSET_PAUSED
+    clock_left = int(left) + inset
     clock_right = min(int(right), clock_left + _CLOCK_FIELD_WIDTH)
     if clock_right <= clock_left + 24:
-        clock_right = min(int(right), clock_left + 180)
-    return clock_left, int(top) - 6, clock_right, int(bottom) + 6
+        clock_right = min(int(right), clock_left + 160)
+    return clock_left, int(top) - 4, clock_right, int(bottom) + 4
 
 
 def _run_ocr_script(left, top, right, bottom, out, preprocess=False):
@@ -313,12 +320,12 @@ def ocr_status_bar(main_hwnd):
     return text
 
 
-def ocr_clock_field(main_hwnd):
+def ocr_clock_field(main_hwnd, label=""):
     """OCR only the simulation clock, binarized and upscaled, when the wide strip drops digits."""
     if not IS_WINDOWS or not os.path.exists(OCR_SCRIPT):
         return None
     left, top, right, bottom = _status_bar_rect(main_hwnd)
-    clock = clock_field_rect(left, top, right, bottom)
+    clock = clock_field_rect(left, top, right, bottom, label)
     out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_clock.png")
     code, text, _err = _run_ocr_script(*clock, out, preprocess=True)
     if code != 0:
@@ -1336,61 +1343,91 @@ _SIM_CLOCK = re.compile(
     r"(?:ANIMATING|PAUSED)\s*:\s*(.{0,48})",
     re.I,
 )
-_CLOCK_NUMBERS = re.compile(r"(\d{1,2}):(\d{2}):(\d{2}(?:\.\d+)?)")
-_OCR_DIGIT = str.maketrans({"O": "0", "o": "0", "I": "1", "l": "1", "|": "1", "S": "5", "B": "8"})
+_CLOCK_HMS = re.compile(r"(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d+))?")
+_CLOCK_MS = re.compile(r"(?<!\d:)(\d{1,2}):(\d{2})\.(\d{2,})")
+_CLOCK_S = re.compile(r"(?<!\d)(\d{1,2})\.(\d{4,})")
+_CLOCK_GROUPS = re.compile(r"(\d{2})(\d{2})\s+(\d{2})\s+(\d{4,})")
+# Windows OCR reads the hh:mm zeros as letters ("coco" for "00:00").
+_OCR_DIGIT = str.maketrans({
+    "o": "0", "O": "0", "c": "0", "C": "0", "D": "0", "Q": "0",
+    "l": "1", "I": "1", "|": "1", "i": "1",
+    "S": "5", "s": "5",
+    "B": "8",
+    "Z": "2", "z": "2",
+    "g": "9",
+})
+# Pause itself takes about this long; fire the wall-clock fallback early so the
+# on-screen sim clock lands near the requested second.
+_WALL_PAUSE_LEAD_S = 0.35
 
 
-def _normalize_clock_text(text):
-    """Pull the clock field and repair O/0 and spaces that Windows OCR inserts."""
-    if not text:
-        return ""
-    match = _SIM_CLOCK.search(text)
-    chunk = match.group(1) if match else text
-    chunk = re.split(r"\(?\s*CPU", chunk, maxsplit=1, flags=re.I)[0]
-    chunk = chunk.translate(_OCR_DIGIT)
-    chunk = re.sub(r"(?<=[\d:])\s+(?=[\d:.])", "", chunk)
-    return chunk
+def _clock_seconds(hours, minutes, seconds, frac=""):
+    if hours > 99 or minutes > 59 or seconds >= 60:
+        return None
+    if frac:
+        seconds += float("0." + frac[:6])
+    return hours * 3600 + minutes * 60 + seconds
+
+
+def _clock_chunk(text):
+    match = _SIM_CLOCK.search(text or "")
+    chunk = match.group(1) if match else (text or "")
+    return re.split(r"[\(\{]\s*CPU", chunk, maxsplit=1, flags=re.I)[0]
 
 
 def _elapsed_seconds(status_bar):
-    """Seconds from the hh:mm:ss clock after ANIMATING: or PAUSED:.
+    """Seconds from the simulation clock, tolerating Windows OCR letter substitutions.
 
-    CPU load and cursor coordinates are not the simulation time. OCR may read
-    zeros as the letter O and may insert spaces inside the clock.
+    A bare digit run such as '450000' is not a clock. 'coco 03 400000' is
+    00:00:03.400000. Hours may be missing ('mm:ss.ffffff' or 'ss.ffffff').
     """
     if not status_bar:
         return None
-    for candidate in (status_bar, _normalize_clock_text(status_bar)):
-        match = _CLOCK_NUMBERS.search(candidate or "")
-        if not match:
-            continue
-        hours = int(match.group(1))
-        minutes = int(match.group(2))
-        seconds = float(match.group(3))
-        if minutes > 59:
-            continue
-        return hours * 3600 + minutes * 60 + seconds
+    chunk = _clock_chunk(status_bar)
+    norm = chunk.translate(_OCR_DIGIT)
+    squeezed = norm
+    while True:
+        nxt = re.sub(r"(?<=[\d:])\s+(?=[\d:.])", "", squeezed)
+        if nxt == squeezed:
+            break
+        squeezed = nxt
+    match = _CLOCK_HMS.search(squeezed)
+    if match:
+        return _clock_seconds(int(match.group(1)), int(match.group(2)), int(match.group(3)), match.group(4) or "")
+    match = _CLOCK_MS.search(squeezed)
+    if match:
+        return _clock_seconds(0, int(match.group(1)), int(match.group(2)), match.group(3))
+    match = _CLOCK_S.search(squeezed)
+    if match:
+        return _clock_seconds(0, 0, int(match.group(1)), match.group(2))
+    spaced = re.sub(r"[^0-9]+", " ", norm).strip()
+    match = _CLOCK_GROUPS.search(spaced)
+    if match:
+        return _clock_seconds(int(match.group(1)), int(match.group(2)), int(match.group(3)), match.group(4))
+    digits = re.sub(r"\D", "", norm)
+    if re.fullmatch(r"\d{12,}", digits or ""):
+        return _clock_seconds(int(digits[0:2]), int(digits[2:4]), int(digits[4:6]), digits[6:])
     return None
 
 
-def run_for_elapsed(ocr_seconds, wall_seconds, target_seconds):
-    """Prefer the status-bar clock. Use wall time only when the clock cannot be read."""
+def run_for_elapsed(ocr_seconds, wall_seconds, target_seconds, lead=_WALL_PAUSE_LEAD_S):
+    """Prefer the status-bar clock. Wall time pauses slightly early to cover the pause key."""
     if ocr_seconds is not None:
         if ocr_seconds >= target_seconds:
             return ocr_seconds, "ocr"
         return None, None
-    if wall_seconds >= target_seconds:
+    if wall_seconds >= max(0.05, target_seconds - lead):
         return wall_seconds, "wall_clock"
     return None, None
 
 
-def run_for_sleep(ocr_seconds, wall_seconds, target_seconds):
-    """Poll faster as the clock, or the wall-clock fallback, nears the target."""
+def run_for_sleep(ocr_seconds, wall_seconds, target_seconds, lead=_WALL_PAUSE_LEAD_S):
+    """Poll faster as the clock, or the early wall-clock fallback, nears the target."""
     remaining = None
     if ocr_seconds is not None:
         remaining = target_seconds - ocr_seconds
     elif wall_seconds is not None:
-        remaining = target_seconds - wall_seconds
+        remaining = (target_seconds - lead) - wall_seconds
     if remaining is None:
         return 0.25
     if remaining <= 0.4:
@@ -1422,48 +1459,53 @@ def tool_proteus_run_for(args):
     # Start when the simulation is already running, not when launch began.
     wall_started = time.time()
     last = {"status_bar": started.get("status_bar"), "state": started.get("state_after")}
+    ocr_raw = []
+    if started.get("status_bar"):
+        ocr_raw.append(started["status_bar"])
+
+    def _finish(elapsed, source, paused):
+        return {
+            "status": "ran_and_paused",
+            "elapsed_seconds": elapsed,
+            "elapsed_source": source,
+            "ocr_text": " | ".join(ocr_raw)[-800:],
+            "start": started,
+            "pause": paused,
+            "status_bar": None if not last else last.get("status_bar"),
+        }
+
     while time.time() < deadline:
         wall = time.time() - wall_started
-        ocr_elapsed = _elapsed_seconds((last or {}).get("status_bar"))
-        if ocr_elapsed is None and wall >= seconds:
-            paused = tool_proteus_pause_sim({})
-            return {
-                "status": "ran_and_paused",
-                "elapsed_seconds": wall,
-                "elapsed_source": "wall_clock",
-                "start": started,
-                "pause": paused,
-                "status_bar": None if not last else last.get("status_bar"),
-            }
+        if _elapsed_seconds((last or {}).get("status_bar")) is None:
+            elapsed, source = run_for_elapsed(None, wall, seconds)
+            if source:
+                return _finish(elapsed, source, tool_proteus_pause_sim({}))
         target = focus_proteus()
         if not target:
-            return {"status": "proteus_disappeared", "start": started, "last": last}
+            return {"status": "proteus_disappeared", "start": started, "last": last, "ocr_text": " | ".join(ocr_raw)[-800:]}
         last = read_sim_state(target["hwnd"])
-        if last.get("state") == "running" and wall_started is None:
-            wall_started = time.time()
+        if last.get("status_bar"):
+            ocr_raw.append(last["status_bar"])
         ocr_elapsed = _elapsed_seconds(last.get("status_bar"))
         if ocr_elapsed is None and last.get("state") in ("running", "paused", "unknown"):
-            if wall_started is not None and time.time() - wall_started >= seconds:
-                ocr_elapsed = None
-            else:
-                clock_text = ocr_clock_field(target["hwnd"])
+            if time.time() - wall_started < max(0.05, seconds - _WALL_PAUSE_LEAD_S):
+                clock_text = ocr_clock_field(target["hwnd"], last.get("status_bar") or "")
+                if clock_text:
+                    ocr_raw.append(clock_text)
                 ocr_elapsed = _elapsed_seconds(clock_text)
                 if ocr_elapsed is not None:
                     last["status_bar"] = clock_text
-        wall = 0 if wall_started is None else time.time() - wall_started
+        wall = time.time() - wall_started
         elapsed, source = run_for_elapsed(ocr_elapsed, wall, seconds)
         if source:
-            paused = tool_proteus_pause_sim({})
-            return {
-                "status": "ran_and_paused",
-                "elapsed_seconds": elapsed,
-                "elapsed_source": source,
-                "start": started,
-                "pause": paused,
-                "status_bar": last.get("status_bar"),
-            }
+            return _finish(elapsed, source, tool_proteus_pause_sim({}))
         time.sleep(run_for_sleep(ocr_elapsed, wall, seconds))
-    return {"status": "timed_out", "start": started, "status_bar": None if not last else last.get("status_bar")}
+    return {
+        "status": "timed_out",
+        "start": started,
+        "status_bar": None if not last else last.get("status_bar"),
+        "ocr_text": " | ".join(ocr_raw)[-800:],
+    }
 
 
 def tool_proteus_screenshot(args):
