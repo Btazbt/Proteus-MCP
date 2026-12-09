@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.0.5
+
+### Fixed
+
+Hardware retest of `86186d7` on Proteus 8.16:
+
+- A template clock is joined to the status text only after cursor fields are stripped from the OCR line, and `clock_seconds` is taken from the template itself. `y: | 00:01:19` is no longer read as a cursor coordinate.
+- A later calibration merges new glyphs into the saved set instead of replacing it, and reports which of `0-9` are still missing. A template match below 0.92 is unreadable, so a missing digit cannot be reported as a neighbouring one. `proteus_collect_clock_digits` pauses, learns, and repeats a few short runs to fill the set. It does not invent digits.
+- `proteus_run_for` reads the clock before F12 and polls it during the run. It pauses when the sim advance reaches `seconds` minus the learned pause latency. `elapsed_seconds` is that advance, rounded to 3 decimals. `clock_seconds` stays the absolute value. The lead grows by the sim-time error, including past 0.5 s, and is written to the pause-lead file after every clocked run.
+- A template clock is combined with an OCR read of the status bar, so `PAUSED`/`ANIMATING` and the message count are still present for pause verification.
+- Clock calibration no longer succeeds on a crop that still contains `PAUSED:`. The digit crop starts 149 px in (168 px for `ANIMATING:`). Leftover label ink to the left of the first digit-sized run is dropped. A glued run is split into `round(width/pitch)` equal pieces, with the pitch measured from the run widths (6 px on 8.16), so `00` is two digits and `700000` is six. Calibration still fails unless the glyph count matches the known text and every glyph has a plausible width, and it does not save templates when it fails. It also requires the simulation to be paused. Saved templates are version 2; an older file in `%TEMP%` is ignored.
+- `+1200.0 y:` and a bare `+1200.0` after the session-ended line are removed from the status text.
+- `proteus_run_for` uses `clock_seconds` for the pause and for `elapsed_seconds` when a clock is read. Without one, the status is `paused_sim_time_unknown`, `elapsed_seconds` is null, and the fallback waits `target / 0.78` wall seconds instead of stopping a lead early. A sim/wall rate measured from clock readings replaces that 0.78 default.
+- `proteus_pause_sim` returns `simulation_paused`. A stop from the running state waits and reads the status bar once more before clicking the Stop button.
+
+### Known issues
+
+- `proteus_run_for` still overshoots short durations on Proteus 8.16, and `plan_lead_seconds` does not change the result. See [#5](https://github.com/Btazbt/Proteus-MCP/issues/5).
+
+## 1.0.4
+
+### Fixed
+
+Hardware retest of 1.0.3 on Proteus 8.16 SP3:
+
+- Follow-up on the family-PC retest of `519386d`: clock crops have blank rows, then a solid line, then faint junk along the bottom. Segmentation clears every full-width line and drops components that touch the top or bottom once the digits sit in between. The bitmap threshold is Otsu against the corner background. `proteus_calibrate_clock` still reports `rows_trimmed`. A clockless `proteus_run_for` pauses `0.8 s` early, and a real clock after the pause nudges that lead for the next run. `elapsed_seconds` is the sim clock, or the wall time when the pause key was sent. `wall_seconds` is how long the call took, including the status read after the sim stopped. Bare coordinates such as `+3700.0` are removed with the `x:` / `y:` labels. The pointer is moved into the schematic before each status read so a Devices tooltip does not replace the bar. `proteus_launch` waits up to 20 s and accepts a Proteus window that was not open before the launch.
+- The simulation clock is read from the status bar without OCR when Proteus exposes it: a Win32 status control (`SB_GETTEXT`) first, then UI Automation. `proteus_probe_status_bar` dumps child-window classes and every text those methods return, and says when the bar is custom-drawn. If neither returns text, the clock crop is segmented into glyphs and matched to templates from `proteus_calibrate_clock` (default frame `00:00:00.000000`). Windows OCR is only the last resort. The parser requires `hh:mm:ss.ffffff` (a colon, or OCR's dotted `HH.MM SS.ffffff` with the fields kept apart). `PAUSED. CO.CO 03.CCCCCO` is 3.0. `PAUSED: CO.CO 02 50 nnnn` and a bare `450000` are rejected, including the old join that turned `00.00 03.000000` into `0.0003`. A reading that jumps backwards is dropped. `proteus_run_for` coasts to about 87% of the target, then pauses at the target minus the measured pause latency and reports `pause_latency_seconds`. With no clock it uses wall time and sets `elapsed_source` to `wall_clock_approximate`. Cursor `x:` / `y:` fields are removed from `status_bar`, `ocr_text`, and `proteus_read_messages`.
+- Unannotated parts whose device name is plain `RES`, `SWITCH`, or `$IDC VOLTMETER` keep a ref of `{device}#{object_index}`. Only an empty or non-printable device is dropped.
+- `proteus_screenshot` no longer crashes when PowerShell returns no stdout (`PYTHONUTF8=1`).
+- `proteus_launch` returns `blocked_by_dialog` when the only window is Labcenter's report-upload prompt. `dismiss_dialogs` clicks No and does not tick Don't ask again.
+- `proteus_start_sim` selects the Schematic Capture tab by default (`auto_switch`). On Proteus 8.16 the document strip is the untitled `LX_APPLN_DClkNoDC` control; the first tab is about 80 px from its left edge. `wrong_tab` remains when that click does not change the view.
+- `proteus_close` returns `blocked_by_dialog` when a known Labcenter modal is up, instead of `close_sent_still_open`.
+- `proteus_run_prospice` `timeout_seconds` is configurable. A timeout returns the log tail and taskkill's the process tree (`/T`).
+
 ## 1.0.3
 
 ### Fixed

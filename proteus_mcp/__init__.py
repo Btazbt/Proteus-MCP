@@ -4,4 +4,4 @@ Enables AI assistants (Claude Code, OpenCode, Cline, Cursor, Antigravity, Codex)
 to inspect, launch, simulate, and control circuit designs in Proteus.
 """
 
-__version__ = "1.0.3"
+__version__ = "1.0.5"

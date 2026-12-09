@@ -19,7 +19,7 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.3 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.5 is the maintained line in this repository.
 
 Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz). The Python reader in this repository is separate from that project.
 
@@ -142,8 +142,11 @@ Tool results are JSON objects. Failures use an `error` string.
 | `proteus_run_prospice` | `sdf_path` (required), `timeout_seconds` (optional, default 30) | `status` `prospice_finished`, `prospice_failed`, or `prospice_timeout`; `returncode`, truncated `stdout`/`stderr`, and `messages` split into info, warnings, errors, fatal |
 | `proteus_read_project` | `project_path` (required) | sheets, components (ref, value, device, package, pins), nets, BOM, firmware paths, warnings. Does not launch Proteus |
 | `proteus_wait_sim` | `state` (`running`, `paused`, or `stopped`), `timeout_seconds` (optional, default 10) | `matched` or `timed_out`, plus the status-bar fields. Does not send keys |
-| `proteus_read_messages` | none | status-bar text, animation state, and the OCR message count. Does not send keys |
-| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool, waits until the status-bar time reaches `seconds`, then pauses with the Pause tool |
+| `proteus_read_messages` | none | status-bar text, animation state, and the message count. Cursor x/y readouts are removed. Does not send keys |
+| `proteus_probe_status_bar` | none | child-window classes plus Win32 and UI Automation text, so a hardware test can see whether the status bar is a real control or custom-drawn |
+| `proteus_calibrate_clock` | `known` (optional, default `00:00:00.000000`) | learns the visible clock glyphs and merges them into the saved set. Reports which of 0-9 are still missing. Pause first |
+| `proteus_collect_clock_digits` | `known` (optional), `steps` (optional) | pauses, learns, then resumes and pauses a few times to merge digits that were not on the first frame. Does not invent digits |
+| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool and pauses from the sim clock. `elapsed_seconds` is the pause clock minus the clock read before F12. `clock_seconds` is the absolute clock. When the clock cannot be read, the status is `paused_sim_time_unknown` |
 | `proteus_screenshot` | `output_path` (optional PNG path) | `saved` and the PNG path, plus the OCR text of that capture |
 
 `proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.
@@ -187,6 +190,10 @@ Get-Content -Raw .\call.json | python -m proteus_mcp
 **Proteus not found.** Set `PROTEUS_HOME` to the folder that contains `BIN\PDS.EXE`. Set `PROTEUS_DATA` when the sample library lives somewhere else.
 
 **OCR helper missing.** Keep `ocr_region.ps1` next to `proteus_mcp/server.py`. The npm package `files` list includes `proteus_mcp/*.ps1`, so a pack of this repository ships the helper.
+
+## Known issues
+
+- **run_for overshoots short durations** ([#5](https://github.com/Btazbt/Proteus-MCP/issues/5)). On Proteus 8.16 hardware, `run_for 2` reliably runs about 2.15 s, `run_for 5` about 5.10 s, and `run_for 0.5` about 1.55 s. The pause lead setting (`plan_lead_seconds`) currently has no measurable effect. Likely cause: the OCR start-verification runs before polling begins. Workaround: read the clock after `run_for` and use the actual elapsed time, and avoid targets under about 1.5 s.
 
 ## Changelog
 

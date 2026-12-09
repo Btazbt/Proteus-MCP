@@ -298,9 +298,10 @@ def _components(buf, section, labels, wire_offsets, warnings):
             warnings.append(f"component {device} pin table does not line up with wires")
             refs = [ref if valid(ref) else 0 for ref in refs]
         text_of = {item["kind"]: item["text"] for item in chain}
+        object_index = _i32(buf, record_at + 12)
         ref = (text_of.get("COMPONENT ID") or "").strip()
         if not _valid_ref(ref):
-            ref = _instance_ref(device)
+            ref = _instance_ref(device, object_index)
         if not _valid_ref(ref):
             warnings.append(f"dropped component with no reference ({device!r})")
             continue
@@ -312,7 +313,7 @@ def _components(buf, section, labels, wire_offsets, warnings):
             "x": _i32(buf, record_at),
             "y": _i32(buf, record_at + 4),
             "rotation_deg": _i32(buf, record_at + 8) / 10,
-            "object_index": _i32(buf, record_at + 12),
+            "object_index": object_index,
             "properties": _parse_properties(properties_text),
             "pin_wires": refs,
         })
@@ -328,13 +329,22 @@ def _valid_ref(ref):
     return all(32 <= ord(ch) < 127 for ch in text)
 
 
-def _instance_ref(device):
-    """Unannotated parts keep their instance in the device name, like RES#63."""
+def _instance_ref(device, object_index):
+    """Unannotated parts use the device name plus the record's object index.
+
+    A real file stores plain RES, SWITCH, or '$IDC VOLTMETER'. The instance
+    number is the object index, so the ref is RES#63 or '$IDC VOLTMETER#10'.
+    A device string that already ends in #digits is kept as written.
+    """
     if not _valid_ref(device):
         return ""
-    if re.search(r"#\d+$", device.strip()):
-        return device.strip()
-    return ""
+    text = device.strip()
+    if re.search(r"#\d+$", text):
+        return text
+    index = _index_in_range(object_index)
+    if index is None:
+        return ""
+    return f"{text}#{index}"
 
 
 def _index_in_range(object_index):
