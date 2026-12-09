@@ -25,10 +25,14 @@ try:
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
+        sim_wall_rate,
         step_remainder,
         strip_cursor_fields,
+        TEMPLATE_VERSION,
+        templates_valid,
         update_plan_lead,
         WALL_LEAD_S,
+        wall_limit,
         wall_pause_due,
     )
 except ImportError:  # running server.py as a loose file
@@ -41,10 +45,14 @@ except ImportError:  # running server.py as a loose file
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
+        sim_wall_rate,
         step_remainder,
         strip_cursor_fields,
+        TEMPLATE_VERSION,
+        templates_valid,
         update_plan_lead,
         WALL_LEAD_S,
+        wall_limit,
         wall_pause_due,
     )
 
@@ -294,19 +302,22 @@ def _status_bar_rect(main_hwnd):
     return left, top, right, bottom
 
 
-# Pixels from the status-strip left to the first clock digit, just after the
-# animation label, with a few pixels of margin. ANIMATING: is wider than PAUSED:.
-_CLOCK_INSET_PAUSED = 100
-_CLOCK_INSET_ANIMATING = 124
+# Pixels from the status-strip left to the first clock digit. On Proteus 8.16
+# the PAUSED: label still covered the crop when this was 100; digits began at
+# column 59. ANIMATING: is three letters longer.
+_CLOCK_INSET_PAUSED = 149
+_CLOCK_INSET_ANIMATING = 168
 _CLOCK_FIELD_WIDTH = 200
 
 
 def clock_field_rect(left, top, right, bottom, label=""):
-    """Crop only the time text: after ANIMATING:/PAUSED: and before (CPU or {CPU."""
+    """Crop only the time text: after ANIMATING:/PAUSED: and before (CPU or {CPU.
+
+    The bitmap is also scanned for the label colon, so a few leftover label
+    pixels do not become a glyph.
+    """
     upper = (label or "").upper()
-    if "PAUSED" in upper:
-        inset = _CLOCK_INSET_PAUSED
-    elif "ANIMATING" in upper:
+    if "ANIMATING" in upper:
         inset = _CLOCK_INSET_ANIMATING
     else:
         inset = _CLOCK_INSET_PAUSED
@@ -368,6 +379,7 @@ def ocr_clock_field(main_hwnd, label=""):
 _STATUS_CLASSES = ("msctls_statusbar32", "statusbarwindow32", "statusbar")
 _CLOCK_TEMPLATES = {}
 _PLAN_LEAD = WALL_LEAD_S
+_SIM_WALL_RATE = None
 # None until the first probe or read. False means Proteus is custom-drawing the bar.
 _DIRECT_STATUS = None
 
@@ -381,21 +393,26 @@ def _lead_path():
 
 
 def _load_plan_lead():
-    global _PLAN_LEAD
+    global _PLAN_LEAD, _SIM_WALL_RATE
     try:
         with open(_lead_path(), encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return
-    lead = data.get("lead") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return
+    lead = data.get("lead")
     if isinstance(lead, (int, float)):
         _PLAN_LEAD = min(1.5, max(0.25, float(lead)))
+    rate = data.get("sim_wall_rate")
+    if isinstance(rate, (int, float)) and 0.2 <= float(rate) <= 2.0:
+        _SIM_WALL_RATE = float(rate)
 
 
 def _save_plan_lead():
     try:
         with open(_lead_path(), "w", encoding="utf-8") as handle:
-            json.dump({"lead": _PLAN_LEAD}, handle)
+            json.dump({"lead": _PLAN_LEAD, "sim_wall_rate": _SIM_WALL_RATE}, handle)
     except OSError:
         pass
 
@@ -418,13 +435,17 @@ def park_pointer(hwnd):
 
 
 def _load_clock_templates():
+    """Load versioned glyph templates. An older unversioned file is ignored."""
     try:
         with open(_template_path(), encoding="utf-8") as handle:
             data = json.load(handle)
     except (OSError, ValueError):
         return
-    if isinstance(data, dict):
-        _CLOCK_TEMPLATES.update({str(key): value for key, value in data.items() if isinstance(value, list)})
+    glyphs = None
+    if isinstance(data, dict) and data.get("version") == TEMPLATE_VERSION:
+        glyphs = data.get("glyphs")
+    if templates_valid(glyphs):
+        _CLOCK_TEMPLATES.update(glyphs)
 
 
 _load_clock_templates()
@@ -1257,7 +1278,11 @@ def tool_proteus_stop_sim(args):
                              "state_after": after["state"]})
     else:
         sent, total = send_chord([VK_LSHIFT], VK_PAUSE)
+        time.sleep(0.35)
         after = _wait_for_state(target, {"stopped"})
+        if after["state"] == "running":
+            time.sleep(0.45)
+            after = _wait_for_state(target, {"stopped"})
         attempts.append({"method": "Shift+Pause (SendInput)", "events_sent": f"{sent}/{total}",
                          "state_after": after["state"]})
         if after["state"] != "stopped" and not args.get("no_fallback"):
@@ -1288,7 +1313,7 @@ def pause_plan(state):
     """Pause pauses a running sim. A paused sim resumes with F12, not another Pause."""
     if state == "paused":
         return {"vk": "F12", "action": "sent_F12", "success": "resumed", "wanted": "running"}
-    return {"vk": "PAUSE", "action": "sent_PAUSE", "success": "paused", "wanted": "paused"}
+    return {"vk": "PAUSE", "action": "sent_PAUSE", "success": "simulation_paused", "wanted": "paused"}
 
 
 def stop_clicks_first(state, no_fallback=False):
@@ -1707,7 +1732,14 @@ def tool_proteus_calibrate_clock(args):
     target, err = _prepare("calibrate")
     if err:
         return err
-    rows = _clock_bits(target["hwnd"], known)
+    state = read_sim_state(target["hwnd"])
+    if state.get("state") != "paused":
+        return {
+            "error": "Pause the simulation before calibrating. The idle status bar has no clock, and a running clock moves between glyphs.",
+            "state": state.get("state"),
+            "status_bar": state.get("status_bar"),
+        }
+    rows = _clock_bits(target["hwnd"], state.get("status_bar") or "PAUSED:")
     if not rows:
         return {"error": "Could not capture a binarized clock crop.", "known": known}
     templates, info = calibrate_templates(rows, known)
@@ -1719,12 +1751,13 @@ def tool_proteus_calibrate_clock(args):
             "rows_trimmed": info["rows_trimmed"],
             "cols_trimmed": info["cols_trimmed"],
             "glyph_count": info["glyph_count"],
+            "rejected": info.get("rejected"),
         }
     _CLOCK_TEMPLATES.clear()
     _CLOCK_TEMPLATES.update(templates)
     try:
         with open(_template_path(), "w", encoding="utf-8") as handle:
-            json.dump(templates, handle)
+            json.dump({"version": TEMPLATE_VERSION, "glyphs": templates}, handle)
     except OSError:
         pass
     return {
@@ -1742,13 +1775,13 @@ def _elapsed_seconds(status_bar):
 
 
 def run_for_elapsed(clock_seconds, wall_seconds, target_seconds, lead=WALL_LEAD_S):
-    """Use a real clock when it reaches the target. Wall time pauses lead seconds early."""
+    """Use a real clock when it reaches the target. Wall time is not reported as sim time."""
     if clock_seconds is not None:
         if clock_seconds >= target_seconds:
             return clock_seconds, "clock"
         return None, None
     if wall_pause_due(wall_seconds, target_seconds, lead):
-        return wall_seconds, "wall_clock_approximate"
+        return None, "sim_time_unknown"
     return None, None
 
 
@@ -1839,21 +1872,30 @@ def tool_proteus_run_for(args):
         paused, issued = _pause_now()
         return paused, after, clock, issued
 
+    def _note_rate(clock_after, issued):
+        global _SIM_WALL_RATE
+        rate = sim_wall_rate(last.get("clock_seconds"), clock_after, issued)
+        if rate is None:
+            return
+        _SIM_WALL_RATE = rate
+        _save_plan_lead()
+
     def _done(paused, after, clock, issued, source):
+        global _SIM_WALL_RATE
         _note_clock(clock)
-        approximate = clock is None
-        # elapsed_seconds is the sim estimate at the pause key, or the clock.
-        # wall_seconds includes the status read after the sim has already stopped.
+        _note_rate(clock, issued)
+        # Wall time is not the simulation clock. Only a real reading is elapsed_seconds.
         return {
             "status": "ran_and_paused",
-            "elapsed_seconds": clock if clock is not None else round(issued, 3),
+            "elapsed_seconds": clock,
             "clock_seconds": clock,
             "wall_seconds": round(_wall(), 3),
-            "elapsed_source": source if clock is not None else "wall_clock_approximate",
-            "approximate": approximate,
+            "elapsed_source": "clock" if clock is not None else "sim_time_unknown",
+            "approximate": clock is None,
+            "sim_wall_rate": _SIM_WALL_RATE,
             "pause_latency_seconds": None if not paused else paused.get("pause_latency_seconds"),
             "plan_lead_seconds": _PLAN_LEAD,
-            "note": "No status-bar clock was read. elapsed_seconds is the wall time from F12 until the pause key. wall_seconds includes the status check after that." if approximate else None,
+            "note": "No simulation clock was read, so elapsed_seconds is unknown. wall_seconds is not sim time." if clock is None else None,
             "ocr_text": " | ".join(ocr_raw)[-800:],
             "start": started,
             "pause": paused,
@@ -1866,11 +1908,12 @@ def tool_proteus_run_for(args):
             return {"status": "proteus_disappeared", "start": started, "last": last, "ocr_text": " | ".join(ocr_raw)[-800:]}
         # No glyph templates and no clock yet: do not OCR on every tick.
         if not _CLOCK_TEMPLATES and last.get("clock_seconds") is None:
-            if wall_pause_due(_wall(), seconds, _PLAN_LEAD):
+            limit = wall_limit(seconds, _SIM_WALL_RATE, _PLAN_LEAD)
+            if _wall() >= limit:
                 paused, issued = _pause_now()
                 paused, after, clock, issued = _step_if_short(target["hwnd"], paused, issued)
                 return _done(paused, after, clock, issued, after.get("text_source") if after else None)
-            remaining = (seconds - _PLAN_LEAD) - _wall()
+            remaining = limit - _wall()
             time.sleep(0.05 if remaining < 0.4 else 0.1)
             continue
         last = read_sim_state(target["hwnd"], allow_ocr=not _CLOCK_TEMPLATES)
@@ -1881,7 +1924,7 @@ def tool_proteus_run_for(args):
             _remember(clock_text)
             clock = accept_monotonic(_elapsed_seconds(clock_text))
         phase = run_control(clock, seconds, _PLAN_LEAD)
-        if phase == "no_clock" and wall_pause_due(_wall(), seconds, _PLAN_LEAD):
+        if phase == "no_clock" and _wall() >= wall_limit(seconds, _SIM_WALL_RATE, _PLAN_LEAD):
             phase = "pause"
         if phase == "pause":
             paused, issued = _pause_now()
@@ -1895,7 +1938,8 @@ def tool_proteus_run_for(args):
         "status_bar": None if not last else last.get("status_bar"),
         "ocr_text": " | ".join(ocr_raw)[-800:],
         "wall_seconds": round(_wall(), 3),
-        "elapsed_source": "wall_clock_approximate" if last.get("clock_seconds") is None else last.get("text_source"),
+        "elapsed_seconds": None,
+        "elapsed_source": "sim_time_unknown" if last.get("clock_seconds") is None else last.get("text_source"),
     }
 
 
@@ -2277,7 +2321,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.4"
+                    "version": "1.0.5"
                 }
             }
         })

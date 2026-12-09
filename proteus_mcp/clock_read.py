@@ -17,17 +17,27 @@ _BARE_NUMBER = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 # 0.6 s key delay plus the 0.15–0.20 s the 8.16 wall fallback still ran past a 2 s target.
 WALL_LEAD_S = 0.8
 _SOLID = 0.70
+# Measured on Proteus 8.16: a digit is about 6 px, and '.' / ':' are about 1 px.
+DIGIT_PITCH = 6
+MARK_MAX = 2
+TEMPLATE_VERSION = 2
+# PAUSED: occupied crop columns 10-54 when the inset was 100, so the digits
+# began 49 px further right. ANIMATING: is three letters longer at ~6 px each.
+CLOCK_INSET_PAUSED = 149
+CLOCK_INSET_ANIMATING = CLOCK_INSET_PAUSED + 19
 
 
 def _drop_stray_axis(part):
     """Drop a leftover 'x:'/'y:' or a bare coordinate such as '+3700.0'."""
     text = part.strip()
     lower = text.lower()
-    if lower in {"x:", "y:"} or _BARE_NUMBER.match(text):
-        return ""
     for suffix in (" y:", " x:"):
         if lower.endswith(suffix):
-            return text[: -len(suffix)].rstrip()
+            text = text[: -len(suffix)].rstrip()
+            lower = text.lower()
+            break
+    if not text or lower in {"x:", "y:"} or _BARE_NUMBER.match(text):
+        return ""
     return text
 _OCR_DIGIT = str.maketrans({
     "o": "0", "O": "0", "c": "0", "C": "0", "D": "0", "Q": "0",
@@ -126,6 +136,27 @@ def wall_pause_due(wall, target, lead=WALL_LEAD_S):
     if wall is None:
         return False
     return wall >= max(0.05, target - max(0.0, lead))
+
+
+def wall_limit(target, rate, lead=WALL_LEAD_S):
+    """Wall time at which a clockless run should pause.
+
+    `rate` is sim seconds per wall second, measured when a clock was readable.
+    Without it, wall time is not sim time and the caller must say so.
+    """
+    if rate and rate > 0:
+        return max(0.05, target / rate)
+    return max(0.05, target - max(0.0, lead))
+
+
+def sim_wall_rate(clock_before, clock_after, wall_elapsed):
+    """Sim seconds advanced per wall second, or None when a clock reading is missing."""
+    if clock_before is None or clock_after is None or wall_elapsed is None or wall_elapsed <= 0.05:
+        return None
+    delta = clock_after - clock_before
+    if delta <= 0:
+        return None
+    return min(2.0, max(0.2, delta / wall_elapsed))
 
 
 def step_remainder(clock, target, latency):
@@ -259,30 +290,107 @@ def trim_solid_borders(rows, ratio=_SOLID):
     return cropped, top + bottom, left + right
 
 
+def _column_runs(rows):
+    if not rows or not rows[0]:
+        return []
+    width = len(rows[0])
+    runs = []
+    x = 0
+    while x < width:
+        if not any(row[x] == "1" for row in rows):
+            x += 1
+            continue
+        start = x
+        while x < width and any(row[x] == "1" for row in rows):
+            x += 1
+        runs.append((start, x - 1))
+    return runs
+
+
+def digit_origin(rows):
+    """Column where the clock digits start, after a PAUSED:/ANIMATING: label if it is in the crop."""
+    runs = _column_runs(rows)
+    if not runs:
+        return 0
+    for index, (start, end) in enumerate(runs):
+        if end - start + 1 > MARK_MAX:
+            continue
+        # Only the first narrow mark can be the label colon. A later ':' is part of the time.
+        if index == 0:
+            if len(runs) > 1 and runs[1][0] - end - 1 >= 2:
+                return runs[1][0]
+            return runs[0][0]
+        word = runs[index - 1][1] - runs[0][0] + 1
+        if word >= 18 and index + 1 < len(runs):
+            return runs[index + 1][0]
+        break
+    return runs[0][0]
+
+
+def crop_clock_digits(rows):
+    origin = digit_origin(rows)
+    if origin <= 0 or not rows:
+        return rows, 0
+    return [row[origin:] for row in rows], origin
+
+
+def _split_run(rows, left, right):
+    """Break a run wider than one digit at its quietest column (a stray bridge)."""
+    width = right - left + 1
+    if width <= DIGIT_PITCH + 2:
+        return [(left, right)]
+    best_x = None
+    best_ink = None
+    for x in range(left + 2, right - 1):
+        ink = sum(row[x] == "1" for row in rows)
+        if best_ink is None or ink < best_ink:
+            best_ink = ink
+            best_x = x
+    if best_x is None:
+        return [(left, right)]
+    return _split_run(rows, left, best_x - 1) + _split_run(rows, best_x + 1, right)
+
+
 def segment_glyphs(rows, trim=True):
     """Split a binarized image (rows of '0'/'1', 1 = ink) into glyphs on empty columns."""
     if trim:
         rows, _rows_trimmed, _cols_trimmed = trim_solid_borders(rows)
+        rows, _skipped = crop_clock_digits(rows)
     if not rows or not rows[0]:
         return []
-    width = len(rows[0])
-    ink = [x for x in range(width) if any(row[x] == "1" for row in rows)]
-    if not ink:
-        return []
-    spans = []
-    start = prev = ink[0]
-    for x in ink[1:]:
-        if x > prev + 1:
-            spans.append((start, prev))
-            start = x
-        prev = x
-    spans.append((start, prev))
     glyphs = []
-    for left, right in spans:
-        glyph = [row[left:right + 1] for row in rows]
-        if any("1" in row for row in glyph):
-            glyphs.append(glyph)
+    for left, right in _column_runs(rows):
+        for piece_left, piece_right in _split_run(rows, left, right):
+            glyph = [row[piece_left:piece_right + 1] for row in rows]
+            if any("1" in row for row in glyph):
+                glyphs.append(glyph)
     return glyphs
+
+
+def glyph_width_ok(char, glyph):
+    """A digit is about 6 px. A dot or colon is about 1 px. A glued pair is not one glyph."""
+    if not glyph or not glyph[0]:
+        return False
+    width = len(glyph[0])
+    if any(len(row) != width for row in glyph):
+        return False
+    if char in ".:":
+        return 1 <= width <= MARK_MAX + 1
+    if char.isdigit():
+        return 3 <= width <= DIGIT_PITCH + 2
+    return False
+
+
+def templates_valid(glyphs):
+    """True when a saved map has plausible widths. An unversioned file is not passed here."""
+    if not isinstance(glyphs, dict) or not glyphs:
+        return False
+    for key, glyph in glyphs.items():
+        if not isinstance(key, str) or not isinstance(glyph, list):
+            return False
+        if not glyph_width_ok(key, glyph):
+            return False
+    return "0" in glyphs and ":" in glyphs
 
 
 def _fit(glyph, width, height):
@@ -339,15 +447,22 @@ def calibrate_templates(rows, known="00:00:00.000000"):
     rows removed before the glyphs were split.
     """
     trimmed, rows_trimmed, cols_trimmed = trim_solid_borders(rows)
+    trimmed, skipped = crop_clock_digits(trimmed)
     glyphs = segment_glyphs(trimmed, trim=False)
     info = {
         "rows_trimmed": rows_trimmed,
-        "cols_trimmed": cols_trimmed,
+        "cols_trimmed": cols_trimmed + skipped,
         "glyph_count": len(glyphs),
     }
     if len(glyphs) != len(known):
         return None, info
     templates = {}
     for glyph, char in zip(glyphs, known):
+        if not glyph_width_ok(char, glyph):
+            info["rejected"] = "width"
+            return None, info
         templates[char] = ["".join(row) for row in glyph]
+    if not templates_valid(templates):
+        info["rejected"] = "width"
+        return None, info
     return templates, info

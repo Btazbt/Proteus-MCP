@@ -7,10 +7,14 @@ import unittest
 from proteus_mcp.clock_read import (
     accept_monotonic,
     calibrate_templates,
+    digit_origin,
+    glyph_width_ok,
     read_clock_glyphs,
     reset_clock_monotonic,
     run_control,
+    _column_runs,
     segment_glyphs,
+    templates_valid,
     step_remainder,
     strip_cursor_fields,
     trim_solid_borders,
@@ -81,8 +85,8 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertIsNone(_elapsed_seconds("PAUSED: CO.CO 02 50 nnnn"))
         self.assertIsNone(_elapsed_seconds("00.0003.000000"))
         self.assertLess(_elapsed_seconds("ANIMATING: 00:00:01.65"), 2)
-        self.assertEqual(run_for_elapsed(None, 2.1, 2), (2.1, "wall_clock_approximate"))
-        self.assertEqual(run_for_elapsed(None, 1.4, 2)[1], "wall_clock_approximate")
+        self.assertEqual(run_for_elapsed(None, 2.1, 2), (None, "sim_time_unknown"))
+        self.assertEqual(run_for_elapsed(None, 1.4, 2), (None, "sim_time_unknown"))
         self.assertEqual(run_for_elapsed(None, 1.0, 2), (None, None))
         self.assertTrue(wall_pause_due(1.4, 2, 0.6))
         self.assertFalse(wall_pause_due(1.2, 2, 0.6))
@@ -90,8 +94,8 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(run_for_elapsed(29.9, 2, 2), (29.9, "clock"))
         paused = clock_field_rect(350, 700, 900, 724, "PAUSED: 00:00:03.400000")
         animating = clock_field_rect(350, 700, 900, 724, "ANIMATING:")
-        self.assertLess(paused[0], animating[0])
-        self.assertLess(animating[0], 350 + 168)
+        self.assertEqual(paused[0], 350 + 149)
+        self.assertEqual(animating[0], 350 + 168)
         self.assertGreater(paused[2] - paused[0], 80)
         self.assertEqual(run_for_sleep(1.8, 1.8, 2), 0.05)
         self.assertEqual(run_for_sleep(None, 1.2, 2), 0.1)
@@ -127,6 +131,7 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(pause_plan("paused")["vk"], "F12")
         self.assertEqual(pause_plan("paused")["success"], "resumed")
         self.assertEqual(pause_plan("running")["vk"], "PAUSE")
+        self.assertEqual(pause_plan("running")["success"], "simulation_paused")
         self.assertTrue(stop_clicks_first("paused"))
         self.assertFalse(stop_clicks_first("running"))
         self.assertFalse(stop_clicks_first("paused", no_fallback=True))
@@ -167,6 +172,15 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(strip_cursor_fields(leaked), "PAUSED: 00:00:02.150000")
         self.assertNotIn("3700", strip_cursor_fields(leaked))
         self.assertNotIn("4200", strip_cursor_fields(leaked))
+        paused_text = "0 2 Message(s) | PAUSED: 00:00:03.700000 | +1200.0 y:"
+        self.assertEqual(
+            strip_cursor_fields(paused_text),
+            "0 2 Message(s) | PAUSED: 00:00:03.700000",
+        )
+        ended = "VSM debugging session has ended. | +1200.0"
+        self.assertEqual(strip_cursor_fields(ended), "VSM debugging session has ended.")
+        self.assertNotIn("1200", strip_cursor_fields(paused_text))
+        self.assertNotIn("1200", strip_cursor_fields(ended))
 
     def test_run_control_coasts_then_pauses_on_the_clock(self):
         self.assertEqual(run_control(None, 10, 0.3), "no_clock")
@@ -206,7 +220,7 @@ class StatusAndArgsTests(unittest.TestCase):
         banded = [row + "00" for row in rows]
         banded.append("1" * len(banded[0]))
         banded.append("1" * len(banded[0]))
-        self.assertEqual(len(segment_glyphs(banded, trim=False)), 1)
+        self.assertEqual(len(_column_runs(banded)), 1)
         trimmed, rows_trimmed, _cols = trim_solid_borders(banded)
         self.assertEqual(rows_trimmed, 2)
         self.assertGreater(len(segment_glyphs(trimmed, trim=False)), 1)
@@ -223,7 +237,7 @@ class StatusAndArgsTests(unittest.TestCase):
                 pattern[x] = "1"
             junk.append("".join(pattern))
         laid_out = [blank, blank, blank, solid] + rows + [blank] + junk
-        self.assertEqual(len(segment_glyphs(laid_out, trim=False)), 1)
+        self.assertEqual(len(_column_runs(laid_out)), 1)
         opened, opened_rows, _opened_cols = trim_solid_borders(laid_out)
         self.assertGreaterEqual(opened_rows, 4)
         self.assertGreater(len(segment_glyphs(opened, trim=False)), 1)
@@ -231,6 +245,24 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertGreater(layout_info["rows_trimmed"], 0)
         self.assertIsNotNone(learned_layout)
         self.assertEqual(read_clock_glyphs(laid_out, learned_layout), 0.0)
+
+    def test_stray_bridge_splits_a_glued_digit_pair(self):
+        left = ["111111", "100001", "100001", "111111"]
+        right = ["111111", "100001", "100001", "111111"]
+        rows = []
+        for y in range(4):
+            bridge = "1" if y == 0 else "0"
+            rows.append(left[y] + bridge + right[y])
+        self.assertEqual(len(segment_glyphs(rows, trim=False)), 2)
+        self.assertTrue(all(glyph_width_ok("0", glyph) for glyph in segment_glyphs(rows, trim=False)))
+        label = ("1" * 24) + "00" + "1" + "000" + "111111"
+        found = digit_origin([label, label, "0" * len(label), label])
+        self.assertEqual(found, 30)
+        self.assertEqual(digit_origin(["1" + "000" + "111111"]), 4)
+        wide = ["1" * 12] * 4
+        self.assertIsNone(calibrate_templates(wide, "0")[0])
+        self.assertFalse(templates_valid({"0": ["111111111111"] * 4}))
+        self.assertFalse(templates_valid({"0": ["111111"] * 4}))
 
     def test_start_pause_stop_chords_unchanged(self):
         with open("proteus_mcp/server.py", encoding="utf-8") as handle:
