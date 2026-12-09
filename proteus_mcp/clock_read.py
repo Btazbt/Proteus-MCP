@@ -20,6 +20,8 @@ _SOLID = 0.70
 # Measured on Proteus 8.16: a digit is about 6 px, and '.' / ':' are about 1 px.
 DIGIT_PITCH = 6
 MARK_MAX = 2
+# Sim seconds per wall second on the family PC when the status clock could not be read.
+DEFAULT_SIM_WALL_RATE = 0.78
 TEMPLATE_VERSION = 2
 # PAUSED: occupied crop columns 10-54 when the inset was 100, so the digits
 # began 49 px further right. ANIMATING: is three letters longer at ~6 px each.
@@ -138,15 +140,14 @@ def wall_pause_due(wall, target, lead=WALL_LEAD_S):
     return wall >= max(0.05, target - max(0.0, lead))
 
 
-def wall_limit(target, rate, lead=WALL_LEAD_S):
+def wall_limit(target, rate=None, lead=WALL_LEAD_S):
     """Wall time at which a clockless run should pause.
 
-    `rate` is sim seconds per wall second, measured when a clock was readable.
-    Without it, wall time is not sim time and the caller must say so.
+    `rate` is sim seconds per wall second. The default is the 0.78 measured on
+    Proteus 8.16, so the pause is not taken a lead early of wall time.
     """
-    if rate and rate > 0:
-        return max(0.05, target / rate)
-    return max(0.05, target - max(0.0, lead))
+    used = rate if rate and rate > 0 else DEFAULT_SIM_WALL_RATE
+    return max(0.05, float(target) / used)
 
 
 def sim_wall_rate(clock_before, clock_after, wall_elapsed):
@@ -334,21 +335,55 @@ def crop_clock_digits(rows):
     return [row[origin:] for row in rows], origin
 
 
-def _split_run(rows, left, right):
-    """Break a run wider than one digit at its quietest column (a stray bridge)."""
+def measure_digit_pitch(run_widths, default=DIGIT_PITCH):
+    """Pitch that divides the wide runs into digit-sized pieces. Defaults to 6 px."""
+    wide = [width for width in run_widths if width >= default]
+    if not wide:
+        return default
+    best = default
+    best_key = None
+    for pitch in range(default - 2, default + 3):
+        if pitch < 4:
+            continue
+        error = 0.0
+        ok = True
+        for width in wide:
+            count = max(1, int(round(width / float(pitch))))
+            piece = width / float(count)
+            if piece < 3 or piece > pitch + 2:
+                ok = False
+                break
+            error += abs(width / float(pitch) - count)
+        if not ok:
+            continue
+        key = (round(error, 3), abs(pitch - default))
+        if best_key is None or key < best_key:
+            best_key = key
+            best = pitch
+    return best
+
+
+def _split_run(left, right, pitch):
+    """Split a glued digit run into round(width/pitch) equal pieces."""
     width = right - left + 1
-    if width <= DIGIT_PITCH + 2:
+    count = max(1, int(round(width / float(pitch))))
+    if count <= 1:
         return [(left, right)]
-    best_x = None
-    best_ink = None
-    for x in range(left + 2, right - 1):
-        ink = sum(row[x] == "1" for row in rows)
-        if best_ink is None or ink < best_ink:
-            best_ink = ink
-            best_x = x
-    if best_x is None:
-        return [(left, right)]
-    return _split_run(rows, left, best_x - 1) + _split_run(rows, best_x + 1, right)
+    pieces = []
+    for index in range(count):
+        start = left + int(round(index * width / float(count)))
+        end = left + int(round((index + 1) * width / float(count))) - 1
+        if end >= start:
+            pieces.append((start, end))
+    return pieces or [(left, right)]
+
+
+def _clock_runs(runs, pitch):
+    """Drop leftover label ink to the left of the first digit-sized run."""
+    for index, (start, end) in enumerate(runs):
+        if end - start + 1 >= pitch:
+            return runs[index:]
+    return runs
 
 
 def segment_glyphs(rows, trim=True):
@@ -358,9 +393,11 @@ def segment_glyphs(rows, trim=True):
         rows, _skipped = crop_clock_digits(rows)
     if not rows or not rows[0]:
         return []
+    runs = _column_runs(rows)
+    pitch = measure_digit_pitch([end - start + 1 for start, end in runs])
     glyphs = []
-    for left, right in _column_runs(rows):
-        for piece_left, piece_right in _split_run(rows, left, right):
+    for left, right in _clock_runs(runs, pitch):
+        for piece_left, piece_right in _split_run(left, right, pitch):
             glyph = [row[piece_left:piece_right + 1] for row in rows]
             if any("1" in row for row in glyph):
                 glyphs.append(glyph)

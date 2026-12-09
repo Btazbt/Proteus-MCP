@@ -25,6 +25,7 @@ try:
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
+        DEFAULT_SIM_WALL_RATE,
         sim_wall_rate,
         step_remainder,
         strip_cursor_fields,
@@ -45,6 +46,7 @@ except ImportError:  # running server.py as a loose file
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
+        DEFAULT_SIM_WALL_RATE,
         sim_wall_rate,
         step_remainder,
         strip_cursor_fields,
@@ -378,7 +380,7 @@ def ocr_clock_field(main_hwnd, label=""):
 
 _STATUS_CLASSES = ("msctls_statusbar32", "statusbarwindow32", "statusbar")
 _CLOCK_TEMPLATES = {}
-_PLAN_LEAD = WALL_LEAD_S
+_PLAN_LEAD = 0.2
 _SIM_WALL_RATE = None
 # None until the first probe or read. False means Proteus is custom-drawing the bar.
 _DIRECT_STATUS = None
@@ -403,7 +405,9 @@ def _load_plan_lead():
         return
     lead = data.get("lead")
     if isinstance(lead, (int, float)):
-        _PLAN_LEAD = min(1.5, max(0.25, float(lead)))
+        # A saved wall lead of 0.8 paused the sim about a second early. Keep the
+        # clock lead to the pause-key delay.
+        _PLAN_LEAD = min(0.35, max(0.05, float(lead)))
     rate = data.get("sim_wall_rate")
     if isinstance(rate, (int, float)) and 0.2 <= float(rate) <= 2.0:
         _SIM_WALL_RATE = float(rate)
@@ -1780,7 +1784,7 @@ def run_for_elapsed(clock_seconds, wall_seconds, target_seconds, lead=WALL_LEAD_
         if clock_seconds >= target_seconds:
             return clock_seconds, "clock"
         return None, None
-    if wall_pause_due(wall_seconds, target_seconds, lead):
+    if wall_seconds is not None and wall_seconds >= wall_limit(target_seconds, None, lead):
         return None, "sim_time_unknown"
     return None, None
 
@@ -1885,17 +1889,18 @@ def tool_proteus_run_for(args):
         _note_clock(clock)
         _note_rate(clock, issued)
         # Wall time is not the simulation clock. Only a real reading is elapsed_seconds.
+        rate = _SIM_WALL_RATE or DEFAULT_SIM_WALL_RATE
         return {
-            "status": "ran_and_paused",
+            "status": "ran_and_paused" if clock is not None else "paused_sim_time_unknown",
             "elapsed_seconds": clock,
             "clock_seconds": clock,
             "wall_seconds": round(_wall(), 3),
             "elapsed_source": "clock" if clock is not None else "sim_time_unknown",
             "approximate": clock is None,
-            "sim_wall_rate": _SIM_WALL_RATE,
+            "sim_wall_rate": rate,
             "pause_latency_seconds": None if not paused else paused.get("pause_latency_seconds"),
             "plan_lead_seconds": _PLAN_LEAD,
-            "note": "No simulation clock was read, so elapsed_seconds is unknown. wall_seconds is not sim time." if clock is None else None,
+            "note": "No simulation clock was read, so this is not a sim-time pause. elapsed_seconds is unknown. wall_seconds is not sim time. The fallback waits target/0.78 wall seconds." if clock is None else None,
             "ocr_text": " | ".join(ocr_raw)[-800:],
             "start": started,
             "pause": paused,

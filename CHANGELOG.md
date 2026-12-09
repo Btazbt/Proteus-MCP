@@ -6,9 +6,9 @@
 
 Hardware retest of `86186d7` on Proteus 8.16:
 
-- Clock calibration no longer succeeds on a crop that still contains `PAUSED:`. The digit crop starts 149 px in (168 px for `ANIMATING:`), and any leftover label colon is skipped. A run wider than one digit is split at its quietest column, so a stray pixel cannot glue `00` into one glyph. Calibration fails unless the glyph count matches the known text and every glyph has a plausible width, and it does not save templates when it fails. It also requires the simulation to be paused. Saved templates are version 2; an older file in `%TEMP%` is ignored.
+- Clock calibration no longer succeeds on a crop that still contains `PAUSED:`. The digit crop starts 149 px in (168 px for `ANIMATING:`). Leftover label ink to the left of the first digit-sized run is dropped. A glued run is split into `round(width/pitch)` equal pieces, with the pitch measured from the run widths (6 px on 8.16), so `00` is two digits and `700000` is six. Calibration still fails unless the glyph count matches the known text and every glyph has a plausible width, and it does not save templates when it fails. It also requires the simulation to be paused. Saved templates are version 2; an older file in `%TEMP%` is ignored.
 - `+1200.0 y:` and a bare `+1200.0` after the session-ended line are removed from the status text.
-- `proteus_run_for` uses `clock_seconds` for the pause and for `elapsed_seconds` when a clock is read. Without one, `elapsed_seconds` is null and `elapsed_source` is `sim_time_unknown`. A sim/wall rate measured from clock readings scales the next clockless pause.
+- `proteus_run_for` uses `clock_seconds` for the pause and for `elapsed_seconds` when a clock is read. Without one, the status is `paused_sim_time_unknown`, `elapsed_seconds` is null, and the fallback waits `target / 0.78` wall seconds instead of stopping a lead early. A sim/wall rate measured from clock readings replaces that 0.78 default.
 - `proteus_pause_sim` returns `simulation_paused`. A stop from the running state waits and reads the status bar once more before clicking the Stop button.
 
 ## 1.0.4

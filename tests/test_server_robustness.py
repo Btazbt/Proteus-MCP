@@ -85,8 +85,8 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertIsNone(_elapsed_seconds("PAUSED: CO.CO 02 50 nnnn"))
         self.assertIsNone(_elapsed_seconds("00.0003.000000"))
         self.assertLess(_elapsed_seconds("ANIMATING: 00:00:01.65"), 2)
-        self.assertEqual(run_for_elapsed(None, 2.1, 2), (None, "sim_time_unknown"))
-        self.assertEqual(run_for_elapsed(None, 1.4, 2), (None, "sim_time_unknown"))
+        self.assertEqual(run_for_elapsed(None, 2.0, 2), (None, None))
+        self.assertEqual(run_for_elapsed(None, 2.6, 2), (None, "sim_time_unknown"))
         self.assertEqual(run_for_elapsed(None, 1.0, 2), (None, None))
         self.assertTrue(wall_pause_due(1.4, 2, 0.6))
         self.assertFalse(wall_pause_due(1.2, 2, 0.6))
@@ -263,6 +263,22 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertIsNone(calibrate_templates(wide, "0")[0])
         self.assertFalse(templates_valid({"0": ["111111111111"] * 4}))
         self.assertFalse(templates_valid({"0": ["111111"] * 4}))
+        # Proteus 8.16 crop at 00:00:03.700000: leftover label ink, then
+        # 12 px pairs, 1 px marks, and a 36 px '700000'. Pitch is 6.
+        spans = [(0, 2), (5, 5), (10, 21), (23, 23), (25, 36), (38, 38), (40, 51), (53, 53), (55, 90)]
+        width = spans[-1][1] + 1 + 50
+        rows = []
+        for _y in range(4):
+            row = ["0"] * width
+            for start, end in spans:
+                for x in range(start, end + 1):
+                    row[x] = "1"
+            rows.append("".join(row))
+        glyphs = segment_glyphs(rows, trim=False)
+        self.assertEqual([len(glyph[0]) for glyph in glyphs], [6, 6, 1, 6, 6, 1, 6, 6, 1, 6, 6, 6, 6, 6, 6])
+        learned, info = calibrate_templates(rows, "00:00:03.700000")
+        self.assertEqual(info["glyph_count"], 15)
+        self.assertIsNotNone(learned)
 
     def test_start_pause_stop_chords_unchanged(self):
         with open("proteus_mcp/server.py", encoding="utf-8") as handle:
