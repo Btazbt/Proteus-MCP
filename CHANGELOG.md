@@ -6,6 +6,7 @@
 
 Hardware retest of `86186d7` on Proteus 8.16:
 
+- A template clock is joined to the status text only after cursor fields are stripped from the OCR line, and `clock_seconds` is taken from the template itself. `y: | 00:01:19` is no longer read as a cursor coordinate.
 - A later calibration merges new glyphs into the saved set instead of replacing it, and reports which of `0-9` are still missing. A template match below 0.92 is unreadable, so a missing digit cannot be reported as a neighbouring one. `proteus_collect_clock_digits` pauses, learns, and repeats a few short runs to fill the set. It does not invent digits.
 - `proteus_run_for` reads the clock before F12. `elapsed_seconds` is the pause clock minus that start clock. `clock_seconds` stays the absolute value. The pause lead moves by the duration error, and a miss larger than a second is ignored so the lead cannot stick at 1.5.
 - A template clock is combined with an OCR read of the status bar, so `PAUSED`/`ANIMATING` and the message count are still present for pause verification.

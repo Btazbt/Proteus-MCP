@@ -6,6 +6,7 @@ import unittest
 
 from proteus_mcp.clock_read import (
     accept_monotonic,
+    combine_status_text,
     calibrate_templates,
     digit_origin,
     glyph_width_ok,
@@ -185,6 +186,16 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(strip_cursor_fields(ended), "VSM debugging session has ended.")
         self.assertNotIn("1200", strip_cursor_fields(paused_text))
         self.assertNotIn("1200", strip_cursor_fields(ended))
+        ocr = "0 2 Message(s) | PAUSED: | +1200.0 y:"
+        clock = "00:01:19.750000"
+        merged = combine_status_text(ocr, clock)
+        self.assertEqual(merged, "0 2 Message(s) | PAUSED: 00:01:19.750000")
+        self.assertNotIn("1200", merged)
+        self.assertNotIn("y:", merged.lower())
+        self.assertAlmostEqual(_elapsed_seconds(clock), 79.75)
+        self.assertAlmostEqual(_elapsed_seconds(merged), 79.75)
+        poisoned = strip_cursor_fields(ocr + " | " + clock)
+        self.assertIn("00:01:19.750000", poisoned)
 
     def test_run_control_coasts_then_pauses_on_the_clock(self):
         self.assertEqual(run_control(None, 10, 0.3), "no_clock")

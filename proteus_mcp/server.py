@@ -31,6 +31,7 @@ try:
         DEFAULT_SIM_WALL_RATE,
         sim_wall_rate,
         step_remainder,
+        combine_status_text,
         strip_cursor_fields,
         TEMPLATE_VERSION,
         templates_valid,
@@ -55,6 +56,7 @@ except ImportError:  # running server.py as a loose file
         DEFAULT_SIM_WALL_RATE,
         sim_wall_rate,
         step_remainder,
+        combine_status_text,
         strip_cursor_fields,
         TEMPLATE_VERSION,
         templates_valid,
@@ -620,39 +622,41 @@ def _acquire_status_text(main_hwnd, allow_ocr=True):
     """Glyph templates, then Windows OCR. Win32 and UI Automation are skipped once unavailable."""
     global _DIRECT_STATUS
     if not IS_WINDOWS:
-        return None, "unavailable"
+        return None, "unavailable", None
     native = None
     automated = None
     if _DIRECT_STATUS is not False:
         native = _native_status_text(main_hwnd)
         if native and elapsed_seconds(native) is not None:
             _DIRECT_STATUS = True
-            return native, "status_text"
+            return native, "status_text", elapsed_seconds(native)
         automated = _automation_status_text(main_hwnd)
         if automated and elapsed_seconds(automated) is not None:
             _DIRECT_STATUS = True
-            return automated, "ui_automation"
+            return automated, "ui_automation", elapsed_seconds(automated)
         if not native and not automated:
             _DIRECT_STATUS = False
     label = native or automated
     templated = _template_clock(main_hwnd, label or "")
+    template_clock = elapsed_seconds(templated) if templated else None
     if templated and allow_ocr:
-        # The template is only the digits. OCR still supplies PAUSED/ANIMATING and the message count.
+        # Strip the OCR text before joining. 'y: | 00:01:19' would otherwise
+        # look like a cursor coordinate and delete the minutes.
         ocr = ocr_status_bar(main_hwnd)
         if ocr:
-            return f"{ocr} | {templated}", "template"
+            return combine_status_text(ocr, templated), "template", template_clock
     if templated and label:
-        return f"{label} {templated}", "template"
+        return combine_status_text(label, templated), "template", template_clock
     if templated:
-        return templated, "template"
+        return templated, "template", template_clock
     if label and classify_status_bar(label)[0] != "unknown":
-        return label, "status_text" if native else "ui_automation"
+        return label, "status_text" if native else "ui_automation", None
     if not allow_ocr:
-        return None, "custom_drawn"
+        return None, "custom_drawn", None
     ocr = ocr_status_bar(main_hwnd)
     if ocr:
-        return ocr, "ocr"
-    return None, "custom_drawn"
+        return ocr, "ocr", None
+    return None, "custom_drawn", None
 
 
 def read_sim_state(main_hwnd, allow_ocr=True):
@@ -665,7 +669,7 @@ def read_sim_state(main_hwnd, allow_ocr=True):
     Returns dict: state = running | paused | stopped | unknown, the status text, message count.
     """
     park_pointer(main_hwnd)
-    text, source = _acquire_status_text(main_hwnd, allow_ocr=allow_ocr)
+    text, source, template_clock = _acquire_status_text(main_hwnd, allow_ocr=allow_ocr)
     text = strip_cursor_fields(text) if text else text
     if not text:
         return {
@@ -676,13 +680,8 @@ def read_sim_state(main_hwnd, allow_ocr=True):
             "clock_seconds": None,
         }
     state, message_count = classify_status_bar(text)
-    # A template clock is authoritative. OCR in the same string can misread a digit.
-    clock = elapsed_seconds(text) if source != "template" else None
-    if source == "template":
-        parts = [part.strip() for part in text.split("|")]
-        clock = elapsed_seconds(parts[-1]) if parts else None
-        if clock is None:
-            clock = elapsed_seconds(text)
+    # The template value is the clock. Do not re-parse the merged status line.
+    clock = template_clock if template_clock is not None else elapsed_seconds(text)
     return {
         "state": state,
         "status_bar": text,

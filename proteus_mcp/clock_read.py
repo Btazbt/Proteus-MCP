@@ -12,7 +12,11 @@ _CURSOR = re.compile(
     r"(?:\|\s*)?x\s*:\s*\|?\s*[+-]?\d+(?:\.\d+)?(?:\s*(?:\|\s*)?y\s*:\s*\|?\s*[+-]?\d+(?:\.\d+)?)?",
     re.I,
 )
-_CURSOR_Y = re.compile(r"(?:\|\s*)?y\s*:\s*\|?\s*[+-]?\d+(?:\.\d+)?", re.I)
+# Do not treat the minutes of a following clock ('y: | 00:01:19') as a coordinate.
+_CURSOR_Y = re.compile(
+    r"(?:\|\s*)?y\s*:\s*\|?\s*[+-]?\d+(?:\.\d+)?(?!\d*:)",
+    re.I,
+)
 _BARE_NUMBER = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
 # 0.6 s key delay plus the 0.15–0.20 s the 8.16 wall fallback still ran past a 2 s target.
 WALL_LEAD_S = 0.8
@@ -81,6 +85,19 @@ def strip_cursor_fields(text):
         if part:
             parts.append(part)
     return " | ".join(parts)
+
+
+def combine_status_text(ocr_text, clock_text):
+    """Join a status-bar label with a template clock.
+
+    Cursor fields are removed from the OCR text first. The clock is appended
+    with a space, not ' | ', so a leftover 'y:' cannot swallow the minutes.
+    """
+    label = strip_cursor_fields(ocr_text) if ocr_text else ""
+    clock = (clock_text or "").strip()
+    if label and clock:
+        return f"{label} {clock}".strip()
+    return label or clock or None
 
 
 def _clock_seconds(hours, minutes, seconds, frac=""):
