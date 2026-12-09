@@ -169,11 +169,28 @@ def step_remainder(clock, target, latency):
     return "resume"
 
 
-def update_plan_lead(lead, clock, target):
-    """Nudge the pause lead by how far the sim clock landed from the target."""
-    if clock is None:
+def update_plan_lead(lead, elapsed, target):
+    """Move the pause lead by how far this run's duration missed the target.
+
+    `elapsed` is pause-clock minus start-clock, not the absolute clock.
+    A jump of more than a second is ignored so a misread cannot pin the lead.
+    """
+    if elapsed is None or target is None:
         return lead
-    return min(1.5, max(0.25, lead + (clock - target)))
+    error = elapsed - target
+    if abs(error) > 1.0:
+        return lead
+    return min(0.5, max(0.0, lead + error))
+
+
+def run_elapsed(start_clock, end_clock):
+    """Seconds this run advanced. None when either clock is missing."""
+    if start_clock is None or end_clock is None:
+        return None
+    delta = end_clock - start_clock
+    if delta < 0:
+        return None
+    return delta
 
 
 def _solid_fraction(bits):
@@ -444,7 +461,25 @@ def _fit(glyph, width, height):
     return fitted
 
 
-def match_glyph(glyph, templates, threshold=0.75):
+# A different digit can share most pixels with the nearest template. Below this
+# the glyph is unreadable; never substitute the nearest character.
+MATCH_THRESHOLD = 0.92
+
+
+def match_score(glyph, template):
+    if not glyph or not template or not glyph[0] or not template[0]:
+        return 0.0
+    height = len(template)
+    width = len(template[0])
+    fitted = _fit(glyph, width, height)
+    return sum(
+        fitted[y][x] == template[y][x]
+        for y in range(height) for x in range(width)
+    ) / float(width * height)
+
+
+def match_glyph(glyph, templates, threshold=MATCH_THRESHOLD):
+    """Return the template character only when the match clears `threshold`."""
     if not glyph or not templates:
         return None
     glyph_w = len(glyph[0])
@@ -452,19 +487,30 @@ def match_glyph(glyph, templates, threshold=0.75):
     best_char = None
     best_score = threshold
     for char, template in templates.items():
-        height = len(template)
-        width = len(template[0]) if template else 0
-        if width < 1 or abs(glyph_w - width) > 1 or abs(glyph_h - height) > 2:
+        if not template or not template[0]:
             continue
-        fitted = _fit(glyph, width, height)
-        score = sum(
-            fitted[y][x] == template[y][x]
-            for y in range(height) for x in range(width)
-        ) / float(width * height)
-        if score > best_score:
+        if abs(glyph_w - len(template[0])) > 1 or abs(glyph_h - len(template)) > 2:
+            continue
+        score = match_score(glyph, template)
+        if score >= best_score:
             best_score = score
             best_char = char
     return best_char
+
+
+def merge_templates(existing, new):
+    """Keep glyphs already learned. New characters fill gaps and refresh matches."""
+    merged = {}
+    if existing:
+        merged.update(existing)
+    if new:
+        merged.update(new)
+    return merged
+
+
+def missing_digits(templates):
+    have = templates or {}
+    return [digit for digit in "0123456789" if digit not in have]
 
 
 def read_clock_glyphs(rows, templates):

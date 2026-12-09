@@ -144,8 +144,9 @@ Tool results are JSON objects. Failures use an `error` string.
 | `proteus_wait_sim` | `state` (`running`, `paused`, or `stopped`), `timeout_seconds` (optional, default 10) | `matched` or `timed_out`, plus the status-bar fields. Does not send keys |
 | `proteus_read_messages` | none | status-bar text, animation state, and the message count. Cursor x/y readouts are removed. Does not send keys |
 | `proteus_probe_status_bar` | none | child-window classes plus Win32 and UI Automation text, so a hardware test can see whether the status bar is a real control or custom-drawn |
-| `proteus_calibrate_clock` | `known` (optional, default `00:00:00.000000`) | learn digit glyphs from the current clock crop for later template matching |
-| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool and pauses from the sim clock. `elapsed_seconds` is that clock. When the clock cannot be read, the status is `paused_sim_time_unknown`, `elapsed_seconds` is null, and the fallback waits about `seconds / 0.78` of wall time |
+| `proteus_calibrate_clock` | `known` (optional, default `00:00:00.000000`) | learns the visible clock glyphs and merges them into the saved set. Reports which of 0-9 are still missing. Pause first |
+| `proteus_collect_clock_digits` | `known` (optional), `steps` (optional) | pauses, learns, then resumes and pauses a few times to merge digits that were not on the first frame. Does not invent digits |
+| `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool and pauses from the sim clock. `elapsed_seconds` is the pause clock minus the clock read before F12. `clock_seconds` is the absolute clock. When the clock cannot be read, the status is `paused_sim_time_unknown` |
 | `proteus_screenshot` | `output_path` (optional PNG path) | `saved` and the PNG path, plus the OCR text of that capture |
 
 `proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.

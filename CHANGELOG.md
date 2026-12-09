@@ -6,6 +6,9 @@
 
 Hardware retest of `86186d7` on Proteus 8.16:
 
+- A later calibration merges new glyphs into the saved set instead of replacing it, and reports which of `0-9` are still missing. A template match below 0.92 is unreadable, so a missing digit cannot be reported as a neighbouring one. `proteus_collect_clock_digits` pauses, learns, and repeats a few short runs to fill the set. It does not invent digits.
+- `proteus_run_for` reads the clock before F12. `elapsed_seconds` is the pause clock minus that start clock. `clock_seconds` stays the absolute value. The pause lead moves by the duration error, and a miss larger than a second is ignored so the lead cannot stick at 1.5.
+- A template clock is combined with an OCR read of the status bar, so `PAUSED`/`ANIMATING` and the message count are still present for pause verification.
 - Clock calibration no longer succeeds on a crop that still contains `PAUSED:`. The digit crop starts 149 px in (168 px for `ANIMATING:`). Leftover label ink to the left of the first digit-sized run is dropped. A glued run is split into `round(width/pitch)` equal pieces, with the pitch measured from the run widths (6 px on 8.16), so `00` is two digits and `700000` is six. Calibration still fails unless the glyph count matches the known text and every glyph has a plausible width, and it does not save templates when it fails. It also requires the simulation to be paused. Saved templates are version 2; an older file in `%TEMP%` is ignored.
 - `+1200.0 y:` and a bare `+1200.0` after the session-ended line are removed from the status text.
 - `proteus_run_for` uses `clock_seconds` for the pause and for `elapsed_seconds` when a clock is read. Without one, the status is `paused_sim_time_unknown`, `elapsed_seconds` is null, and the fallback waits `target / 0.78` wall seconds instead of stopping a lead early. A sim/wall rate measured from clock readings replaces that 0.78 default.

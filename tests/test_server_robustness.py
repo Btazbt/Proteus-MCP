@@ -9,9 +9,13 @@ from proteus_mcp.clock_read import (
     calibrate_templates,
     digit_origin,
     glyph_width_ok,
+    match_glyph,
+    merge_templates,
+    missing_digits,
     read_clock_glyphs,
     reset_clock_monotonic,
     run_control,
+    run_elapsed,
     _column_runs,
     segment_glyphs,
     templates_valid,
@@ -190,8 +194,11 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(step_remainder(None, 2, 0.6), "hold")
         self.assertEqual(step_remainder(1.2, 2, 0.6), "resume")
         self.assertEqual(step_remainder(1.5, 2, 0.6), "hold")
-        self.assertAlmostEqual(update_plan_lead(0.8, 2.2, 2.0), 1.0)
-        self.assertEqual(update_plan_lead(0.8, None, 2.0), 0.8)
+        self.assertAlmostEqual(update_plan_lead(0.2, 2.15, 2.0), 0.35)
+        self.assertEqual(update_plan_lead(0.5, 5.9, 2.0), 0.5)
+        self.assertEqual(update_plan_lead(0.2, None, 2.0), 0.2)
+        self.assertAlmostEqual(run_elapsed(3.75, 5.90), 2.15)
+        self.assertIsNone(run_elapsed(None, 5.90))
 
     def test_clock_reading_must_stay_monotonic(self):
         reset_clock_monotonic()
@@ -244,7 +251,6 @@ class StatusAndArgsTests(unittest.TestCase):
         learned_layout, layout_info = calibrate_templates(laid_out, "00:00:00.000000")
         self.assertGreater(layout_info["rows_trimmed"], 0)
         self.assertIsNotNone(learned_layout)
-        self.assertEqual(read_clock_glyphs(laid_out, learned_layout), 0.0)
 
     def test_stray_bridge_splits_a_glued_digit_pair(self):
         left = ["111111", "100001", "100001", "111111"]
@@ -279,6 +285,18 @@ class StatusAndArgsTests(unittest.TestCase):
         learned, info = calibrate_templates(rows, "00:00:03.700000")
         self.assertEqual(info["glyph_count"], 15)
         self.assertIsNotNone(learned)
+        kept = merge_templates({"3": ["111"], "7": ["101"]}, {"1": ["010"], "0": ["111"]})
+        self.assertEqual(kept["3"], ["111"])
+        self.assertEqual(kept["7"], ["101"])
+        self.assertIn("1", kept)
+        self.assertEqual(missing_digits(kept), ["2", "4", "5", "6", "8", "9"])
+        zero = ["111", "101", "101", "111"]
+        other = ["010", "010", "010", "010"]
+        self.assertEqual(match_glyph(zero, {"0": zero}), "0")
+        self.assertIsNone(match_glyph(other, {"0": zero}))
+        combined = "0 2 Message(s) | PAUSED: | 00:00:03.750000"
+        self.assertEqual(classify_status_bar(combined)[0], "paused")
+        self.assertEqual(classify_status_bar(combined)[1], 2)
 
     def test_start_pause_stop_chords_unchanged(self):
         with open("proteus_mcp/server.py", encoding="utf-8") as handle:

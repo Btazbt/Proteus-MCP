@@ -21,7 +21,10 @@ try:
         accept_monotonic,
         calibrate_templates,
         elapsed_seconds,
+        merge_templates,
+        missing_digits,
         read_clock_glyphs,
+        run_elapsed,
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
@@ -42,7 +45,10 @@ except ImportError:  # running server.py as a loose file
         accept_monotonic,
         calibrate_templates,
         elapsed_seconds,
+        merge_templates,
+        missing_digits,
         read_clock_glyphs,
+        run_elapsed,
         reset_clock_monotonic,
         run_control,
         segment_glyphs,
@@ -554,6 +560,16 @@ def _clock_bits(main_hwnd, label=""):
     return rows or None
 
 
+def _format_clock(seconds):
+    if seconds is None:
+        return None
+    whole = int(seconds)
+    frac = int(round((seconds - whole) * 1_000_000))
+    hours, rem = divmod(whole, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours:02d}:{minutes:02d}:{secs:02d}.{frac:06d}"
+
+
 def _template_clock(main_hwnd, label=""):
     if not _CLOCK_TEMPLATES:
         return None
@@ -620,6 +636,11 @@ def _acquire_status_text(main_hwnd, allow_ocr=True):
             _DIRECT_STATUS = False
     label = native or automated
     templated = _template_clock(main_hwnd, label or "")
+    if templated and allow_ocr:
+        # The template is only the digits. OCR still supplies PAUSED/ANIMATING and the message count.
+        ocr = ocr_status_bar(main_hwnd)
+        if ocr:
+            return f"{ocr} | {templated}", "template"
     if templated and label:
         return f"{label} {templated}", "template"
     if templated:
@@ -655,12 +676,19 @@ def read_sim_state(main_hwnd, allow_ocr=True):
             "clock_seconds": None,
         }
     state, message_count = classify_status_bar(text)
+    # A template clock is authoritative. OCR in the same string can misread a digit.
+    clock = elapsed_seconds(text) if source != "template" else None
+    if source == "template":
+        parts = [part.strip() for part in text.split("|")]
+        clock = elapsed_seconds(parts[-1]) if parts else None
+        if clock is None:
+            clock = elapsed_seconds(text)
     return {
         "state": state,
         "status_bar": text,
         "message_count": message_count,
         "text_source": source,
-        "clock_seconds": accept_monotonic(elapsed_seconds(text)),
+        "clock_seconds": accept_monotonic(clock),
     }
 
 
@@ -1246,6 +1274,7 @@ def tool_proteus_start_sim(args):
         "state_after": after["state"],
         "status_bar": after["status_bar"],
         "message_count": after["message_count"],
+        "clock_before": before.get("clock_seconds"),
         "target_window": target["title"],
     }
 
@@ -1757,20 +1786,76 @@ def tool_proteus_calibrate_clock(args):
             "glyph_count": info["glyph_count"],
             "rejected": info.get("rejected"),
         }
+    merged = merge_templates(_CLOCK_TEMPLATES, templates)
     _CLOCK_TEMPLATES.clear()
-    _CLOCK_TEMPLATES.update(templates)
+    _CLOCK_TEMPLATES.update(merged)
     try:
         with open(_template_path(), "w", encoding="utf-8") as handle:
-            json.dump({"version": TEMPLATE_VERSION, "glyphs": templates}, handle)
+            json.dump({"version": TEMPLATE_VERSION, "glyphs": merged}, handle)
     except OSError:
         pass
+    missing = missing_digits(merged)
     return {
         "status": "calibrated",
         "known": known,
-        "glyphs": sorted(templates.keys()),
+        "glyphs": sorted(merged.keys()),
+        "learned": sorted(templates.keys()),
+        "missing_digits": missing,
         "rows_trimmed": info["rows_trimmed"],
         "cols_trimmed": info["cols_trimmed"],
         "saved": _template_path(),
+    }
+
+
+def tool_proteus_collect_clock_digits(args):
+    """Merge glyphs from several paused frames. Digits that were not on screen are not invented."""
+    if not IS_WINDOWS:
+        return {"error": "Only supported on Windows."}
+    try:
+        steps = int((args or {}).get("steps") or 4)
+    except (TypeError, ValueError):
+        return {"error": "steps must be an integer"}
+    steps = max(1, min(steps, 8))
+    target, err = _prepare("collect")
+    if err:
+        return err
+    state = read_sim_state(target["hwnd"])
+    if state.get("state") == "running":
+        tool_proteus_pause_sim({"assume_running": True})
+    frames = []
+    supplied = (args or {}).get("known")
+    for index in range(steps):
+        state = read_sim_state(target["hwnd"])
+        if state.get("state") != "paused":
+            frames.append({"step": index, "error": "not paused", "state": state.get("state")})
+            break
+        known = supplied if index == 0 and supplied else None
+        if not known:
+            ocr = ocr_clock_field(target["hwnd"], state.get("status_bar") or "PAUSED:")
+            known = _format_clock(elapsed_seconds(ocr)) if ocr else None
+        if not known:
+            frames.append({"step": index, "skipped": "clock text did not parse"})
+        else:
+            result = tool_proteus_calibrate_clock({"known": known})
+            frames.append({
+                "step": index,
+                "known": known,
+                "status": result.get("status"),
+                "error": result.get("error"),
+                "learned": result.get("learned"),
+                "missing_digits": result.get("missing_digits"),
+            })
+        if not missing_digits(_CLOCK_TEMPLATES):
+            break
+        if index + 1 == steps:
+            break
+        tool_proteus_pause_sim({})
+        time.sleep(1.2)
+        tool_proteus_pause_sim({"assume_running": True})
+    return {
+        "glyphs": sorted(_CLOCK_TEMPLATES.keys()),
+        "missing_digits": missing_digits(_CLOCK_TEMPLATES),
+        "frames": frames,
     }
 
 
@@ -1827,8 +1912,10 @@ def tool_proteus_run_for(args):
     deadline = time.time() + timeout
     # Count from the F12 key, including the time start spent confirming ANIMATING.
     wall_started = started.get("key_sent_at") or time.time()
+    # Clock on screen before F12. elapsed_seconds is the advance from here, not the absolute clock.
+    start_clock = started.get("clock_before")
     reset_clock_monotonic()
-    last = {"status_bar": strip_cursor_fields(started.get("status_bar")), "state": started.get("state_after"), "clock_seconds": _elapsed_seconds(started.get("status_bar")), "text_source": "start"}
+    last = {"status_bar": strip_cursor_fields(started.get("status_bar")), "state": started.get("state_after"), "clock_seconds": start_clock if start_clock is not None else _elapsed_seconds(started.get("status_bar")), "text_source": "start"}
     ocr_raw = []
     if last.get("status_bar"):
         ocr_raw.append(last["status_bar"])
@@ -1842,11 +1929,12 @@ def tool_proteus_run_for(args):
     def _wall():
         return time.time() - wall_started
 
+    def _duration(clock):
+        return run_elapsed(start_clock, clock)
+
     def _note_clock(clock):
         global _PLAN_LEAD
-        if clock is None:
-            return
-        updated = update_plan_lead(_PLAN_LEAD, clock, seconds)
+        updated = update_plan_lead(_PLAN_LEAD, _duration(clock), seconds)
         if updated != _PLAN_LEAD:
             _PLAN_LEAD = updated
             _save_plan_lead()
@@ -1861,7 +1949,7 @@ def tool_proteus_run_for(args):
         after = read_sim_state(hwnd)
         _remember(after.get("status_bar"))
         clock = after.get("clock_seconds")
-        if step_remainder(clock, seconds, _PLAN_LEAD) != "resume":
+        if step_remainder(_duration(clock), seconds, _PLAN_LEAD) != "resume":
             return paused, after, clock, issued
         tool_proteus_pause_sim({})
         for _step in range(8):
@@ -1871,7 +1959,7 @@ def tool_proteus_run_for(args):
             after = read_sim_state(hwnd, allow_ocr=not _CLOCK_TEMPLATES)
             _remember(after.get("status_bar"))
             clock = after.get("clock_seconds")
-            if step_remainder(clock, seconds, 0.12) != "resume":
+            if step_remainder(_duration(clock), seconds, 0.12) != "resume":
                 break
         paused, issued = _pause_now()
         return paused, after, clock, issued
@@ -1892,8 +1980,9 @@ def tool_proteus_run_for(args):
         rate = _SIM_WALL_RATE or DEFAULT_SIM_WALL_RATE
         return {
             "status": "ran_and_paused" if clock is not None else "paused_sim_time_unknown",
-            "elapsed_seconds": clock,
+            "elapsed_seconds": _duration(clock),
             "clock_seconds": clock,
+            "clock_at_start": start_clock,
             "wall_seconds": round(_wall(), 3),
             "elapsed_source": "clock" if clock is not None else "sim_time_unknown",
             "approximate": clock is None,
@@ -1928,7 +2017,7 @@ def tool_proteus_run_for(args):
             clock_text = ocr_clock_field(target["hwnd"], last.get("status_bar") or "")
             _remember(clock_text)
             clock = accept_monotonic(_elapsed_seconds(clock_text))
-        phase = run_control(clock, seconds, _PLAN_LEAD)
+        phase = run_control(_duration(clock), seconds, _PLAN_LEAD)
         if phase == "no_clock" and _wall() >= wall_limit(seconds, _SIM_WALL_RATE, _PLAN_LEAD):
             phase = "pause"
         if phase == "pause":
@@ -2265,6 +2354,25 @@ TOOLS = [
             "required": []
         },
         "handler": tool_proteus_calibrate_clock,
+    },
+    {
+        "name": "proteus_collect_clock_digits",
+        "description": "Learn clock glyphs from the paused frame, then resume and pause a few times to merge digits that were not on screen. Does not invent missing digits.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "known": {
+                    "type": "string",
+                    "description": "Exact clock text for the first frame. Later frames use the clock OCR when it parses."
+                },
+                "steps": {
+                    "type": "number",
+                    "description": "How many paused frames to learn. Default 4, maximum 8."
+                }
+            },
+            "required": []
+        },
+        "handler": tool_proteus_collect_clock_digits,
     },
     {
         "name": "proteus_run_for",
