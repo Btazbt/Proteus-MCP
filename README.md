@@ -191,6 +191,10 @@ Get-Content -Raw .\call.json | python -m proteus_mcp
 
 **OCR helper missing.** Keep `ocr_region.ps1` next to `proteus_mcp/server.py`. The npm package `files` list includes `proteus_mcp/*.ps1`, so a pack of this repository ships the helper.
 
+## Known issues
+
+- **run_for overshoots short durations** ([#5](https://github.com/Btazbt/Proteus-MCP/issues/5)). On Proteus 8.16 hardware, `run_for 2` reliably runs about 2.15 s, `run_for 5` about 5.10 s, and `run_for 0.5` about 1.55 s. The pause lead setting (`plan_lead_seconds`) currently has no measurable effect. Likely cause: the OCR start-verification runs before polling begins. Workaround: read the clock after `run_for` and use the actual elapsed time, and avoid targets under about 1.5 s.
+
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md).

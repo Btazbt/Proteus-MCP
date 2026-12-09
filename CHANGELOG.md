@@ -15,6 +15,10 @@ Hardware retest of `86186d7` on Proteus 8.16:
 - `proteus_run_for` uses `clock_seconds` for the pause and for `elapsed_seconds` when a clock is read. Without one, the status is `paused_sim_time_unknown`, `elapsed_seconds` is null, and the fallback waits `target / 0.78` wall seconds instead of stopping a lead early. A sim/wall rate measured from clock readings replaces that 0.78 default.
 - `proteus_pause_sim` returns `simulation_paused`. A stop from the running state waits and reads the status bar once more before clicking the Stop button.
 
+### Known issues
+
+- `proteus_run_for` still overshoots short durations on Proteus 8.16, and `plan_lead_seconds` does not change the result. See [#5](https://github.com/Btazbt/Proteus-MCP/issues/5).
+
 ## 1.0.4
 
 ### Fixed
