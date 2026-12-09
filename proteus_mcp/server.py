@@ -413,18 +413,30 @@ def _load_plan_lead():
         return
     lead = data.get("lead")
     if isinstance(lead, (int, float)):
-        # A saved wall lead of 0.8 paused the sim about a second early. Keep the
-        # clock lead to the pause-key delay.
-        _PLAN_LEAD = min(0.35, max(0.05, float(lead)))
+        _PLAN_LEAD = min(1.5, max(0.0, float(lead)))
     rate = data.get("sim_wall_rate")
     if isinstance(rate, (int, float)) and 0.2 <= float(rate) <= 2.0:
         _SIM_WALL_RATE = float(rate)
 
 
+def lead_record(lead, rate):
+    """JSON body for the pause-lead file. lead is always present."""
+    record = {"lead": round(float(lead), 3)}
+    if isinstance(rate, (int, float)):
+        record["sim_wall_rate"] = round(float(rate), 3)
+    return record
+
+
 def _save_plan_lead():
+    path = _lead_path()
+    temporary = path + ".tmp"
     try:
-        with open(_lead_path(), "w", encoding="utf-8") as handle:
-            json.dump({"lead": _PLAN_LEAD, "sim_wall_rate": _SIM_WALL_RATE}, handle)
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(lead_record(_PLAN_LEAD, _SIM_WALL_RATE), handle)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
     except OSError:
         pass
 
@@ -1934,8 +1946,8 @@ def tool_proteus_run_for(args):
     def _note_clock(clock):
         global _PLAN_LEAD
         updated = update_plan_lead(_PLAN_LEAD, _duration(clock), seconds)
-        if updated != _PLAN_LEAD:
-            _PLAN_LEAD = updated
+        _PLAN_LEAD = updated
+        if _duration(clock) is not None:
             _save_plan_lead()
 
     def _pause_now():
@@ -2024,7 +2036,18 @@ def tool_proteus_run_for(args):
             paused, after, clock, issued = _step_if_short(target["hwnd"], paused, issued)
             source = "clock" if clock is not None else (after.get("text_source") if after else None)
             return _done(paused, after, clock, issued, source)
-        time.sleep(0.05 if phase == "poll" else 0.15)
+        duration = _duration(clock)
+        if duration is None:
+            time.sleep(0.12)
+        else:
+            remaining = (seconds - _PLAN_LEAD) - duration
+            # Poll the sim clock closely enough that the pause lands within about 0.1 s.
+            if remaining <= 0.25:
+                time.sleep(0.02)
+            elif remaining <= 0.6:
+                time.sleep(0.05)
+            else:
+                time.sleep(0.12)
     return {
         "status": "timed_out",
         "start": started,

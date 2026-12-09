@@ -197,7 +197,9 @@ def update_plan_lead(lead, elapsed, target):
     error = elapsed - target
     if abs(error) > 1.0:
         return lead
-    return min(0.5, max(0.0, lead + error))
+    # The pause lead is the sim-time latency. It has to be allowed to grow
+    # past 0.5 s; a cap there froze the lead while runs still landed 0.25 s late.
+    return min(1.5, max(0.0, lead + error))
 
 
 def run_elapsed(start_clock, end_clock):
@@ -207,7 +209,7 @@ def run_elapsed(start_clock, end_clock):
     delta = end_clock - start_clock
     if delta < 0:
         return None
-    return delta
+    return round(delta, 3)
 
 
 def _solid_fraction(bits):

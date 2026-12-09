@@ -206,8 +206,16 @@ class StatusAndArgsTests(unittest.TestCase):
         self.assertEqual(step_remainder(1.2, 2, 0.6), "resume")
         self.assertEqual(step_remainder(1.5, 2, 0.6), "hold")
         self.assertAlmostEqual(update_plan_lead(0.2, 2.15, 2.0), 0.35)
+        self.assertAlmostEqual(update_plan_lead(0.45, 2.25, 2.0), 0.70)
         self.assertEqual(update_plan_lead(0.5, 5.9, 2.0), 0.5)
         self.assertEqual(update_plan_lead(0.2, None, 2.0), 0.2)
+        lead = 0.2
+        key_latency = 0.25
+        for _ in range(8):
+            landed = (2.0 - lead) + key_latency
+            lead = update_plan_lead(lead, landed, 2.0)
+        self.assertAlmostEqual(lead, key_latency, delta=0.02)
+        self.assertAlmostEqual((2.0 - lead) + key_latency, 2.0, delta=0.1)
         self.assertAlmostEqual(run_elapsed(3.75, 5.90), 2.15)
         self.assertIsNone(run_elapsed(None, 5.90))
 
