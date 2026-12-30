@@ -162,44 +162,36 @@ def tool_proteus_pcb_suggest_layout(args):
         for member in members:
             pin_nets.setdefault(member.split(".", 1)[0], set()).add(net_name)
 
-    groups = []
-    used = set()
-    for component in components:
-        device = (component.get("device") or "").upper()
-        if not (device.startswith("PC817") or "OPTO" in device):
-            continue
-        members = [component["ref"]]
-        nets_here = pin_nets.get(component["ref"], set())
-        for other in components:
-            if other["ref"] == component["ref"] or other["ref"] in used:
-                continue
-            if (other.get("device") or "").upper() == "RES" and pin_nets.get(other["ref"], set()) & nets_here:
-                members.append(other["ref"])
-        used.update(members)
-        groups.append({
-            "name": f"opto-{component['ref']}",
-            "parts": members,
-            "reason": "Keep the opto-isolator with the resistor on its LED side.",
-        })
+    parent = {component["ref"]: component["ref"] for component in components}
 
-    sides = {"12V": [], "3V3": [], "other": []}
+    def find_ref(ref):
+        while parent[ref] != ref:
+            parent[ref] = parent[parent[ref]]
+            ref = parent[ref]
+        return ref
+
+    signal_nets = {
+        name for name in nets
+        if _power_side(name) not in ("GND",) and not str(name).startswith("NET_")
+    }
+    for name in signal_nets:
+        refs = []
+        for member in nets[name]:
+            ref = member.split(".", 1)[0]
+            if ref in parent and ref not in refs:
+                refs.append(ref)
+        for ref in refs[1:]:
+            parent[find_ref(ref)] = find_ref(refs[0])
+    grouped = {}
     for component in components:
-        if component["ref"] in used:
-            continue
-        nets_here = pin_nets.get(component["ref"], set())
-        side = "other"
-        if any(_power_side(name) == "12V" for name in nets_here):
-            side = "12V"
-        elif any(_power_side(name) == "3V3" for name in nets_here):
-            side = "3V3"
-        sides[side].append(component["ref"])
-    for side, refs in sides.items():
-        if refs:
-            groups.append({
-                "name": f"side-{side}",
-                "parts": refs,
-                "reason": "Keep this supply side together and separate from the other side.",
-            })
+        grouped.setdefault(find_ref(component["ref"]), []).append(component["ref"])
+    groups = []
+    for refs in grouped.values():
+        groups.append({
+            "name": "net-group-" + refs[0],
+            "parts": refs,
+            "reason": "Keep parts that share a signal net together.",
+        })
 
     edge = []
     for terminal in terminals:
@@ -218,17 +210,34 @@ def tool_proteus_pcb_suggest_layout(args):
             })
 
     decoupling = []
-    ics = [item for item in components if (item.get("pin_count") or 0) >= 4 or (item.get("ref") or "").upper().startswith("U")]
     caps = [item for item in components if (item.get("device") or "").upper() in ("CAP", "CAPACITOR")]
-    for ic in ics:
-        ic_nets = pin_nets.get(ic["ref"], set())
-        near = [cap["ref"] for cap in caps if pin_nets.get(cap["ref"], set()) & ic_nets]
-        if near:
-            decoupling.append({"ic": ic["ref"], "capacitors": near, "reason": "Place decoupling capacitors next to the IC supply pins."})
+    for cap in caps:
+        cap_nets = pin_nets.get(cap["ref"], set())
+        grounded = any(_power_side(name) == "GND" for name in cap_nets)
+        partners = []
+        for component in components:
+            if component["ref"] == cap["ref"]:
+                continue
+            if pin_nets.get(component["ref"], set()) & cap_nets:
+                partners.append(component["ref"])
+        if grounded and partners:
+            decoupling.append({
+                "ic": partners[0],
+                "capacitors": [cap["ref"]],
+                "reason": "This capacitor sits between a signal or supply net and GND, so keep it next to the part it filters.",
+            })
 
+    hints = {str(item).upper() for item in (args.get("high_current_nets") or [])}
+    power_parts = [
+        component for component in components
+        if (component.get("device") or "").upper().startswith(("CONN", "FUSE", "REG", "78", "79"))
+        or (component.get("ref") or "").upper().startswith(("J", "F"))
+    ]
     high_current = sorted({
         name for name in nets
-        if _power_side(name) in ("12V", "GND") or "12" in name.upper()
+        if name.upper() in hints or (
+            _power_side(name) == "12V" and any(pin_nets.get(part["ref"], set()) & {name} for part in power_parts)
+        )
     })
     plan_lines = [
         "Suggested PCB layout. This is a plan only; it does not edit ROOT.LYT.",

@@ -1605,19 +1605,47 @@ class PdsprjProject:
         wire_names: dict[int, set[str]] = {}
         wire_endpoints: dict[int, list[str]] = {}
 
+        wires = [o for o in sec.objects if o["type"] == "wire"]
+        for o in wires:
+            wid = o["start"]
+            parent.setdefault(wid, wid)
+            for l in o["labels"]:
+                if l["text"]:
+                    wire_names.setdefault(wid, set()).add(l["text"])
+
+        def on_segment(point, wire) -> bool:
+            px, py = int(point[0]), int(point[1])
+            for start, end in zip(wire["points"], wire["points"][1:]):
+                if start[0] == end[0] == px and min(start[1], end[1]) <= py <= max(start[1], end[1]):
+                    return True
+                if start[1] == end[1] == py and min(start[0], end[0]) <= px <= max(start[0], end[0]):
+                    return True
+            return False
+
         for o in sec.objects:
-            if o["type"] == "wire":
-                wid = o["start"]
-                parent.setdefault(wid, wid)
-                for l in o["labels"]:
-                    if l["text"]:
-                        wire_names.setdefault(wid, set()).add(l["text"])
-            elif o["type"] == "junction":
+            if o["type"] == "junction":
                 ptrs = [p for p in o["pointers"] if p]
                 for p in ptrs[1:]:
                     union(ptrs[0], p)
-            elif o["type"] == "terminal":
+                for wire in wires:
+                    if on_segment(o["origin"], wire):
+                        parent.setdefault(wire["start"], wire["start"])
+                        if ptrs:
+                            union(ptrs[0], wire["start"])
+                        else:
+                            union(wire["start"], wire["start"])
+        for index, wire in enumerate(wires):
+            for other in wires[index + 1:]:
+                ends = list(wire["points"][:1]) + list(wire["points"][-1:])
+                other_ends = list(other["points"][:1]) + list(other["points"][-1:])
+                if any(on_segment(point, other) for point in ends) or any(on_segment(point, wire) for point in other_ends):
+                    union(wire["start"], other["start"])
+        for o in sec.objects:
+            if o["type"] == "terminal":
                 p = o["pointers"][0]
+                if not p:
+                    conn = _terminal_conn_point(o)
+                    p = next((wire["start"] for wire in wires if on_segment(conn, wire)), 0)
                 if p:
                     parent.setdefault(p, p)
                     lbl = o["label"]["text"]
@@ -1636,10 +1664,24 @@ class PdsprjProject:
                     if self.cdb is not None
                     else None
                 )
+                lib_pins = self.dsn.library.device_pins(o["device"]) if self.dsn.library else []
+                rot, mir = _decode_transform(o["transform"])
                 for idx, p in enumerate(o["pointers"]):
+                    pname = cdb_pins[idx]["name"] if (cdb_pins and idx < len(cdb_pins)) else str(idx + 1)
+                    # A pin with no wire pointer is still connected when it sits on
+                    # a junction. A wire that merely crosses the pin is not a connection.
+                    if not p and idx < len(lib_pins):
+                        dx, dy = _transform_point(lib_pins[idx]["conn_x"], lib_pins[idx]["conn_y"], rot, mir)
+                        point = (o["origin"][0] + dx, o["origin"][1] + dy)
+                        junction = next(
+                            (item for item in sec.objects if item["type"] == "junction" and item["origin"] == [point[0], point[1]]),
+                            None,
+                        )
+                        if junction:
+                            ptrs = [ptr for ptr in junction["pointers"] if ptr]
+                            p = ptrs[0] if ptrs else next((wire["start"] for wire in wires if on_segment(point, wire)), 0)
                     if p:
                         parent.setdefault(p, p)
-                        pname = cdb_pins[idx]["name"] if (cdb_pins and idx < len(cdb_pins)) else str(idx + 1)
                         wire_endpoints.setdefault(p, []).append(f"{ref}.{pname}")
 
         groups: dict[int, dict[str, Any]] = {}
@@ -1652,6 +1694,8 @@ class PdsprjProject:
         named_nets: dict[str, list[str]] = {}
         anon_idx = 1
         for g in groups.values():
+            if not g["endpoints"]:
+                continue
             if g["names"]:
                 name = sorted(g["names"])[0]
             else:

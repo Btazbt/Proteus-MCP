@@ -1594,10 +1594,14 @@ def tool_proteus_close(args):
         if blocked:
             return blocked
 
-    for window in wins:
-        user32.PostMessageW(window["hwnd"], WM_CLOSE, 0, 0)
-    time.sleep(0.6)
-    remaining_windows = find_proteus_windows()
+    remaining_windows = wins
+    for _ in range(4):
+        for window in remaining_windows:
+            user32.PostMessageW(window["hwnd"], WM_CLOSE, 0, 0)
+        time.sleep(0.6)
+        remaining_windows = find_proteus_windows()
+        if not remaining_windows:
+            break
     if not force:
         blocked = _blocked_by_dialog(remaining_windows, pids)
         if blocked:
@@ -1606,7 +1610,12 @@ def tool_proteus_close(args):
     if not remaining:
         return {"status": "closed", "pids": pids, "method": "WM_CLOSE"}
     if not force:
-        return {"status": "close_sent_still_open", "pids": pids, "remaining": remaining}
+        return {
+            "error": "Proteus is still open after WM_CLOSE.",
+            "status": "close_sent_still_open",
+            "pids": pids,
+            "remaining": remaining,
+        }
 
     killed = [_taskkill_image(image) for image in ("PDS.EXE", "ISIS.EXE", "ARES.EXE")]
     time.sleep(0.4)
