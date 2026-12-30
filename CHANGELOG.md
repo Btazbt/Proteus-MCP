@@ -2,17 +2,23 @@
 
 ## 1.0.6
 
+### Changed
+
+- Schematic editing writes the `.pdsprj` file directly. The GUI-click implementations of the editing tools are removed. `proteus_launch`, simulation, screenshot, and close still drive the Proteus window.
+- `proteus_switch_sheet` selects the active sheet for later edits and can rename the sheet title in `ROOT.CDB`.
+- Edits refuse a project that looks open in Proteus unless `force` is true, write a dated backup before the first edit, replace the file atomically, and re-parse it before returning `verified: true`.
+- `proteus_place_device` clones a placed device from a donor project. The donor index scans the Proteus samples folder and `PROTEUS_DONORS`.
+
 ### Added
 
-- Schematic editing tools for an open Proteus 8.16 ISIS project: `proteus_create_sheet`, `proteus_switch_sheet`, `proteus_place_device`, `proteus_edit_component`, `proteus_draw_wire`, `proteus_place_terminal`, `proteus_place_net_label`, `proteus_add_note`, `proteus_save_project`, and `proteus_delete_component`.
-- Each tool verifies the edit by re-reading the saved project, checking window or dialog state, or reading a screenshot. An unconfirmed action returns an error.
-- A missing library part such as `BAT85` is placed as the nearest available match, and the substitution is reported. A ground terminal with a custom net name is placed as a named output terminal, because that ground label caused a netlist error on 8.16.
-- GUI access sits behind `proteus_mcp.gui.SchematicGui`. Unit tests inject a mock Proteus window. The live backend is `proteus_mcp.win32_gui`.
-- README lists an 11-step schematic hardware checklist for the Windows PC.
+- `proteus_read_schematic` returns sheets, components, wires, nets, terminals, labels, and notes.
+- `proteus_mcp/pdsprj_format.py` and [`docs/PDSPRJ_FORMAT.md`](docs/PDSPRJ_FORMAT.md). Format notes are credited to Fretzzz/proteus-mcp and Xedygen/proteus-mcp (both MIT). maneeshacooray/proteus-veiwer was a read-only reference.
+- Known gaps: no T-junction split of an existing wire; a part needs a donor that already places it; `0x28` graph records and legacy `0x00` probe records are kept verbatim; a new sheet has no border.
+- Schematic editing tools: `proteus_create_sheet`, `proteus_switch_sheet`, `proteus_place_device`, `proteus_edit_component`, `proteus_draw_wire`, `proteus_place_terminal`, `proteus_place_net_label`, `proteus_add_note`, `proteus_save_project`, and `proteus_delete_component`.
 
 ### Fixed
 
-Hardware test of the schematic tools on Proteus 8.16 SP3:
+Earlier GUI-click attempts on Proteus 8.16 SP3, now replaced by the file writer:
 
 - Schematic mouse clicks reuse the server `SendInput` structures. A second `INPUT` class no longer breaks `send_mouse_click`.
 - Save clicks OK on the 8.16 format prompt and does not tick Remember my decision.

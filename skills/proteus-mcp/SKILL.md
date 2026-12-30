@@ -1,6 +1,6 @@
 ---
 name: proteus-mcp
-description: Control Proteus 8 Professional EDA via MCP — inspect .pdsprj projects, launch schematics, edit an open ISIS schematic, control interactive simulation (F12/Shift+Pause/Pause), search sample circuits, and run batch SPICE simulations.
+description: Control Proteus 8 Professional EDA via MCP — inspect and edit .pdsprj schematics on disk, launch schematics, control interactive simulation (F12/Shift+Pause/Pause), search sample circuits, and run batch SPICE simulations.
 ---
 
 # Proteus 8 Professional MCP Integration
@@ -16,16 +16,17 @@ Use this skill when interacting with Proteus 8 Professional (`PDS.EXE`), electro
    Call `proteus_launch(project_path="path/to/circuit.pdsprj")`.
    If `project_path` is omitted, opens a blank Proteus instance.
 
-3. **Edit the schematic** (simulation must be stopped; pass `project_path` so the tool can re-read the file):
-   - `proteus_create_sheet(name, title)` and `proteus_switch_sheet(name)`
-   - `proteus_place_device(device, x, y, rotation)` — keyword or library name; a missing part is substituted and reported
+3. **Edit the schematic file** (close the project in Proteus first; pass `project_path`):
+   - `proteus_read_schematic(project_path, sheet)`
+   - `proteus_create_sheet(title)` and `proteus_switch_sheet(name)` — switch selects the active sheet and can rename its title
+   - `proteus_place_device(device, x, y, rotation)` — clones the device from a donor project found in the samples index
    - `proteus_edit_component(ref, new_ref, value, properties)`
    - `proteus_draw_wire(from_ref, from_pin, to_ref, to_pin)` or `points`
-   - `proteus_place_terminal(kind, name, x, y)` and `proteus_place_net_label(name, x, y)`
-   - `proteus_add_note(text, x, y, kind)`
-   - `proteus_delete_component(ref)` to undo a mistaken placement
-   - `proteus_save_project(project_path)`
-   Treat a result without `verified: true` as a failure.
+   - `proteus_place_terminal(kind, name, x, y)` and `proteus_place_net_label(name, wire_index)`
+   - `proteus_add_note(text, x, y)`
+   - `proteus_delete_component(ref)`
+   - `proteus_save_project(project_path)` re-reads the file. Edits are already written.
+   Treat a result without `verified: true` as a failure. A T-junction into the middle of an existing wire is not supported.
 
 4. **Interactive Simulation Control**:
    - `proteus_start_sim`: Starts or resumes interactive simulation (sends F12).

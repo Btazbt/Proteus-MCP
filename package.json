@@ -11,6 +11,7 @@
     "proteus_mcp/*.py",
     "proteus_mcp/*.ps1",
     "README.md",
+    "docs",
     "LICENSE",
     "CHANGELOG.md",
     "skills"
