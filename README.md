@@ -2,7 +2,7 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Btazbt/Proteus-MCP/badge)](https://scorecard.dev/viewer/?uri=github.com/Btazbt/Proteus-MCP)
 
-MCP server that lets AI assistants drive Labcenter Proteus 8 on Windows: launch projects, run interactive VSM simulation, inspect `.pdsprj` files, and run ProSPICE.
+MCP server that lets AI assistants drive Labcenter Proteus 8 on Windows: launch projects, edit an open ISIS schematic, run interactive VSM simulation, inspect `.pdsprj` files, and run ProSPICE.
 
 The server speaks stdio JSON-RPC (MCP). It finds the Proteus install, focuses the schematic window, and sends the same keyboard shortcuts the VSM manual documents. There is no official Proteus API.
 
@@ -19,7 +19,7 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.5 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.6 is the maintained line in this repository.
 
 Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz). The Python reader in this repository is separate from that project.
 
@@ -148,6 +148,16 @@ Tool results are JSON objects. Failures use an `error` string.
 | `proteus_collect_clock_digits` | `known` (optional), `steps` (optional) | pauses, learns, then resumes and pauses a few times to merge digits that were not on the first frame. Does not invent digits |
 | `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool and pauses from the sim clock. `elapsed_seconds` is the pause clock minus the clock read before F12. `clock_seconds` is the absolute clock. When the clock cannot be read, the status is `paused_sim_time_unknown` |
 | `proteus_screenshot` | `output_path` (optional PNG path) | `saved` and the PNG path, plus the OCR text of that capture |
+| `proteus_create_sheet` | `name` (required), `title` (optional, defaults to `name`), `project_path` (required unless a project was launched) | `sheet_created` after save and re-read, or an error if the sheet is not confirmed |
+| `proteus_switch_sheet` | `name` (required), `project_path` (optional) | `sheet_switched` when the window title or Design menu shows that sheet |
+| `proteus_place_device` | `device` (required name or keyword), `x`, `y` (required schematic units), `rotation` (0/90/180/270), `project_path` | `device_placed` with the assigned `ref`. A missing library part is replaced by the nearest match and reported in `substitution` |
+| `proteus_edit_component` | `ref` (required), `new_ref`, `value`, `properties`, `project_path` | `component_edited` after the saved project shows the new reference, value, or properties |
+| `proteus_draw_wire` | `from_ref`, `from_pin`, `to_ref`, `to_pin`, or `points` (`[{x,y}, ...]`), `project_path` | `wire_drawn` when the two pins share a net, or when the saved wire endpoints match the points |
+| `proteus_place_terminal` | `kind` (`ground`, `power`, `input`, `output`), `name`, `x`, `y`, `rotation`, `project_path` | `terminal_placed`. A ground terminal with a custom net name is placed as a named output and reported in `substitution` |
+| `proteus_place_net_label` | `name`, `x`, `y`, `project_path` | `net_label_placed` when the saved wire or net carries that name |
+| `proteus_add_note` | `text`, `x`, `y`, `kind` (`text` or `script`), `project_path` | `note_added` after the project re-read or screenshot OCR contains the text |
+| `proteus_save_project` | `project_path` | `saved` after the file re-reads as a Proteus project |
+| `proteus_delete_component` | `ref`, `project_path` | `component_deleted` when the reference is gone from the saved project |
 
 `proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.
 
@@ -156,6 +166,26 @@ Tool results are JSON objects. Failures use an `error` string.
 Stopped simulation text is `VSM debugging session has ended.` Other unrecognized status-bar text stays `unknown`.
 
 `state_before` and `state_after` are `running`, `paused`, `stopped`, or `unknown`.
+
+Schematic coordinates are the same 10 nm units stored in the `.pdsprj` file (`0.1` inch = `254000`). Stop the simulation before editing. Each schematic tool returns `verified: true` only after a project re-read, a window or dialog check, or a screenshot OCR check confirms the result. An unconfirmed GUI action is an error.
+
+## Schematic hardware test
+
+Run these on the Windows PC with Proteus 8.16 SP3, Schematic Capture in front, and the simulation stopped. Use a scratch copy of a project. After each step, the tool result must say `verified: true`. A result without that flag is a failure even if the schematic looks right.
+
+1. `proteus_launch` the scratch project, then `proteus_save_project` with that `project_path`. The file re-reads and `status` is `saved`.
+2. `proteus_create_sheet` with `name` `Power` and `title` `Power stage`. Design > Edit Sheet Properties shows those fields, and `proteus_read_project` lists the new sheet.
+3. `proteus_switch_sheet` to `Root`, then back to `Power`. The window title or Design menu matches the requested sheet.
+4. `proteus_place_device` `RES` at a clear coordinate with `rotation` `90`. Re-read shows a new resistor at that rotation.
+5. `proteus_place_device` `BAT85`. If that part is missing, the result names the substitute library part and the placed device matches the substitute.
+6. `proteus_edit_component` changes that resistor's reference and value. Re-read matches, and the old reference is gone.
+7. Place a second resistor and `proteus_draw_wire` from pin `1` of the first to pin `1` of the second. Re-read puts both pins on one net.
+8. `proteus_place_terminal` `ground` (unnamed, net `GND`) and `output` named `SENSE`. A `ground` terminal requested with the custom name `SENSE` is reported as an output substitution.
+9. `proteus_place_net_label` `NETA` on the wire from step 7. Re-read shows that net or wire label.
+10. `proteus_add_note` with a short text note and a `script` block. Re-read or screenshot OCR contains the text.
+11. `proteus_delete_component` on the edited resistor. Re-read no longer lists that reference. Then `proteus_save_project` again.
+
+Running a simulation writes sim state into the project file. Compare sheets, parts, and nets, not the raw file bytes.
 
 ## Keyboard and status
 

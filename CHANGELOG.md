@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.6
+
+### Added
+
+- Schematic editing tools for an open Proteus 8.16 ISIS project: `proteus_create_sheet`, `proteus_switch_sheet`, `proteus_place_device`, `proteus_edit_component`, `proteus_draw_wire`, `proteus_place_terminal`, `proteus_place_net_label`, `proteus_add_note`, `proteus_save_project`, and `proteus_delete_component`.
+- Each tool verifies the edit by re-reading the saved project, checking window or dialog state, or reading a screenshot. An unconfirmed action returns an error.
+- A missing library part such as `BAT85` is placed as the nearest available match, and the substitution is reported. A ground terminal with a custom net name is placed as a named output terminal, because that ground label caused a netlist error on 8.16.
+- GUI access sits behind `proteus_mcp.gui.SchematicGui`. Unit tests inject a mock Proteus window. The live backend is `proteus_mcp.win32_gui`.
+- README lists an 11-step schematic hardware checklist for the Windows PC.
+
 ## 1.0.5
 
 ### Fixed

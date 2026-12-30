@@ -1029,6 +1029,11 @@ def tool_proteus_launch(args):
         if not p.exists():
             return {"error": f"Project file not found: {project_path}"}
         cmd.append(str(p))
+        try:
+            from proteus_mcp.schematic import remember_project
+            remember_project(str(p))
+        except ImportError:
+            pass
 
     existing = {window["hwnd"] for window in find_proteus_windows()}
     proc = subprocess.Popen(cmd)
@@ -2432,6 +2437,13 @@ TOOLS = [
     },
 ]
 
+try:
+    from proteus_mcp.schematic import SCHEMATIC_TOOLS
+except ImportError:  # running server.py as a loose file
+    from schematic import SCHEMATIC_TOOLS
+
+TOOLS.extend(SCHEMATIC_TOOLS)
+
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 
 
@@ -2456,7 +2468,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.5"
+                    "version": "1.0.6"
                 }
             }
         })
