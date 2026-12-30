@@ -25,6 +25,8 @@ Hardware test of the schematic tools on Proteus 8.16 SP3:
 - Component edit types into the focused field. Delete selects the centred component before sending Delete.
 - Terminals Mode is also opened by scanning the left mode toolbar until the selector lists `GROUND`.
 - Cursor OCR falls back to the full window, and the parser accepts `+100.0 y: +0.0`.
+- Sheet status parsing accepts `ROOT | \x07 Root 1`. Pick Devices ignores the window title, so `RES` is not confused with `Proteus`. The object selector skips a list that only holds the project name.
+- Schematic clicks use per-monitor DPI awareness and the canvas child rectangle. `PROTEUS_MCP_DEBUG=1` writes a screenshot and control dump to `%TEMP%\\proteus_mcp_debug` on failure.
 
 ## 1.0.5
 

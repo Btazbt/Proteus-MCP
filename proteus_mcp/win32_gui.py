@@ -8,6 +8,7 @@ Edit Component) use the control ids observed on 8.16 SP3: 257, 513, OK 1.
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import re
 import time
@@ -17,6 +18,20 @@ from proteus_mcp.gui import SchematicGui
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
+
+def _enable_dpi_awareness():
+    """Use physical pixels so GetWindowRect and clicks agree on a scaled display."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        return
+    except Exception:
+        pass
+    try:
+        user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+_enable_dpi_awareness()
 
 WM_COMMAND = 0x0111
 WM_SETTEXT = 0x000C
@@ -189,7 +204,7 @@ def _send_unicode(ch):
         time.sleep(0.01)
 
 
-from proteus_mcp.schematic import parse_cursor_coords
+from proteus_mcp.schematic import parse_cursor_coords, parse_sheet_status
 
 
 class WindowsGui(SchematicGui):
@@ -313,7 +328,7 @@ class WindowsGui(SchematicGui):
             return True
         left, top, right, bottom = _window_rect(hwnd)
         from proteus_mcp import server
-        server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+        self.click((left + right) // 2, (top + bottom) // 2)
         self.key("ctrl+a")
         self.type_text(str(text))
         time.sleep(0.15)
@@ -338,7 +353,7 @@ class WindowsGui(SchematicGui):
         if self.dialog_open(hwnd):
             left, top, right, bottom = _window_rect(ok)
             from proteus_mcp import server
-            server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+            self.click((left + right) // 2, (top + bottom) // 2)
             time.sleep(0.35)
         return not self.dialog_open(hwnd)
 
@@ -381,12 +396,16 @@ class WindowsGui(SchematicGui):
         return True
 
     def click(self, x, y, double=False):
-        from proteus_mcp import server
-        server.send_mouse_click(int(x), int(y))
-        if double:
+        # SetCursorPos and mouse_event share the physical coordinate space used
+        # for calibration. SendInput absolute coords can miss on a scaled display.
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.04)
+        for _ in range(2 if double else 1):
+            user32.mouse_event(0x0002, 0, 0, 0, 0)
+            time.sleep(0.03)
+            user32.mouse_event(0x0004, 0, 0, 0, 0)
             time.sleep(0.05)
-            server.send_mouse_click(int(x), int(y))
-        time.sleep(0.25)
+        time.sleep(0.2)
         return True
 
     def move(self, x, y):
@@ -394,27 +413,7 @@ class WindowsGui(SchematicGui):
         time.sleep(0.12)
         return True
 
-    def _selector_list(self):
-        hwnd = self._hwnd()
-        if not hwnd:
-            return None
-        lists = []
-        for child in self._children(hwnd):
-            if (child.get("class") or "") != "ListBox":
-                continue
-            left, top, right, bottom = child["rect"]
-            if right - left < 40 or bottom - top < 40:
-                continue
-            lists.append(child)
-        if not lists:
-            return None
-        lists.sort(key=lambda item: item["rect"][0])
-        return lists[0]["hwnd"]
-
-    def object_selector_items(self):
-        handle = self._selector_list()
-        if not handle:
-            return []
+    def _list_items(self, handle):
         count = int(user32.SendMessageW(handle, LB_GETCOUNT, 0, 0) or 0)
         items = []
         for index in range(max(count, 0)):
@@ -423,6 +422,38 @@ class WindowsGui(SchematicGui):
             if buf.value:
                 items.append(buf.value)
         return items
+
+    def _selector_list(self):
+        hwnd = self._hwnd()
+        if not hwnd:
+            return None
+        title = (self.window_title() or "").lower()
+        best = None
+        best_score = -1
+        for child in self._children(hwnd):
+            if (child.get("class") or "") != "ListBox":
+                continue
+            left, top, right, bottom = child["rect"]
+            if right - left < 40 or bottom - top < 40:
+                continue
+            items = self._list_items(child["hwnd"])
+            # The project name is not a device list. Prefer theDEVICES selector.
+            if items and all(item.lower() in title or item.lower().endswith(".pdsprj") for item in items):
+                continue
+            score = len(items)
+            caption = (child.get("text") or "").lower()
+            if "device" in caption or any(item.upper() in ("GROUND", "POWER", "AND", "RES") for item in items):
+                score += 20
+            if score > best_score:
+                best = child["hwnd"]
+                best_score = score
+        return best
+
+    def object_selector_items(self):
+        handle = self._selector_list()
+        if not handle:
+            return []
+        return self._list_items(handle)
 
     def select_object(self, name):
         handle = self._selector_list()
@@ -448,7 +479,7 @@ class WindowsGui(SchematicGui):
         top_index = int(user32.SendMessageW(handle, 0x018E, 0, 0) or 0)  # LB_GETTOPINDEX
         y = top + (index - top_index) * max(item_h, 12) + max(item_h, 12) // 2
         from proteus_mcp import server
-        server.send_mouse_click(left + 24, y)
+        self.click(left + 24, y)
         time.sleep(0.2)
         selected = int(user32.SendMessageW(handle, LB_GETCURSEL, 0, 0))
         return selected == index
@@ -463,12 +494,38 @@ class WindowsGui(SchematicGui):
                 return window.get("title") or ""
         return _window_text(hwnd)
 
+    def _canvas_rect(self):
+        hwnd = self._hwnd()
+        if not hwnd:
+            return None
+        main = _window_rect(hwnd)
+        best = None
+        best_area = 0
+        for child in self._children(hwnd):
+            left, top, right, bottom = child["rect"]
+            width, height = right - left, bottom - top
+            if width < 200 or height < 200:
+                continue
+            class_name = (child.get("class") or "").lower()
+            if class_name in ("toolbarwindow32", "listbox", "systabcontrol32", "button"):
+                continue
+            # The editing window is the large child to the right of the selector.
+            if left < main[0] + 80:
+                continue
+            area = width * height
+            if area > best_area:
+                best = (left, top, right, bottom)
+                best_area = area
+        return best
+
     def editing_rect(self):
+        canvas = self._canvas_rect()
+        if canvas:
+            return canvas
         hwnd = self._hwnd()
         if not hwnd:
             return None
         left, top, right, bottom = _window_rect(hwnd)
-        # Leave the mode toolbar, object selector, and status bar out of the sheet.
         return left + 220, top + 140, right - 40, bottom - 50
 
     def window_rect(self, hwnd):
@@ -508,8 +565,17 @@ class WindowsGui(SchematicGui):
         return text or ""
 
     def sheet_status(self):
-        if not self._hwnd():
+        hwnd = self._hwnd()
+        if not hwnd:
             return ""
+        texts = []
+        for child in self._children(hwnd):
+            text = (child.get("text") or "").strip()
+            if text:
+                texts.append(text)
+        native = " | ".join(texts)
+        if parse_sheet_status(native):
+            return native
         return self._ocr_rect(self._bottom_bar_rect(False), "proteus_mcp_sheet.png")
 
     def cursor_coords(self):
@@ -528,8 +594,7 @@ class WindowsGui(SchematicGui):
         field = self.control(dialog, class_substr="Edit")
         if field:
             left, top, right, bottom = _window_rect(field)
-            from proteus_mcp import server
-            server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+            self.click((left + right) // 2, (top + bottom) // 2)
             time.sleep(0.15)
             self.key("ctrl+a")
             buf = ctypes.create_unicode_buffer(wanted)
@@ -540,17 +605,17 @@ class WindowsGui(SchematicGui):
                 return seen
         else:
             rect = _window_rect(dialog)
-            from proteus_mcp import server
-            server.send_mouse_click(rect[0] + 80, rect[1] + 48)
+            self.click(rect[0] + 80, rect[1] + 48)
             time.sleep(0.15)
             self.key("ctrl+a")
         self.key("ctrl+a")
         time.sleep(0.05)
         self.type_text(wanted)
         time.sleep(0.2)
+        time.sleep(0.25)
         if field:
             seen = _window_text(field)
-            if seen:
+            if seen.strip().lower() == wanted.lower():
                 return seen
         shot = self.screenshot_ocr()
         ocr = (shot or {}).get("ocr_text") or ""
@@ -568,7 +633,7 @@ class WindowsGui(SchematicGui):
             return False
         left, top, right, bottom = _window_rect(field)
         from proteus_mcp import server
-        server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+        self.click((left + right) // 2, (top + bottom) // 2)
         time.sleep(0.12)
         self.key("ctrl+a")
         self.type_text(str(new))
@@ -659,7 +724,7 @@ class WindowsGui(SchematicGui):
         if y >= bottom - 4:
             y = min(bottom - 8, top + 12 + int(index) * 22)
         from proteus_mcp import server
-        server.send_mouse_click(x, y)
+        self.click(x, y)
         time.sleep(0.35)
         return True
 
@@ -679,7 +744,7 @@ class WindowsGui(SchematicGui):
         from proteus_mcp import server
         y = top + 10
         while y < bottom - 6:
-            server.send_mouse_click(x, y)
+            self.click(x, y)
             time.sleep(0.2)
             if self._selector_has_terminal():
                 return True
@@ -715,6 +780,37 @@ class WindowsGui(SchematicGui):
         if not hwnd:
             return {"state": "unknown"}
         return server.read_sim_state(hwnd)
+
+    def dump_debug(self, payload):
+        folder = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_debug")
+        os.makedirs(folder, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        shot = os.path.join(folder, stamp + ".png")
+        self.screenshot_ocr(shot)
+        tree = []
+        hwnd = self._hwnd()
+        if hwnd:
+            for child in self._children(hwnd):
+                tree.append({
+                    "class": child.get("class"),
+                    "text": child.get("text") or "",
+                    "rect": list(child.get("rect") or []),
+                })
+        record = {
+            "error": payload.get("error"),
+            "status": payload.get("status"),
+            "canvas": self._canvas_rect(),
+            "editing_rect": self.editing_rect(),
+            "selector": self.object_selector_items(),
+            "sheet_status": self.sheet_status(),
+            "cursor": self.cursor_coords(),
+            "children": tree[:200],
+            "screenshot": shot,
+        }
+        path = os.path.join(folder, stamp + ".json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(record, handle, indent=2)
+        return folder
 
     def leftover_dialogs(self):
         main = self._hwnd()

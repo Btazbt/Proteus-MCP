@@ -114,6 +114,10 @@ class SchematicGui:
         """Replace a dialog field whose current text is `current`."""
         raise NotImplementedError
 
+    def dump_debug(self, payload):
+        """Optional failure dump. Backends that cannot capture the screen return None."""
+        return None
+
     def sleep(self, seconds):
         time.sleep(seconds)
 

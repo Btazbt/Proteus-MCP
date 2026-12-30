@@ -103,18 +103,38 @@ def cdb_root_name(path):
     return raw.decode("latin-1")
 
 
-def parse_sheet_status(text):
-    """Return (name, title) from a status bar such as 'Power - Power stage'."""
+def clean_status_text(text):
+    """Drop control characters such as BEL and turn separators into spaces."""
     if not text:
+        return ""
+    cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in str(text))
+    cleaned = cleaned.replace("|", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def parse_sheet_status(text):
+    """Return (name, title) from a status bar such as 'Power - Power stage'.
+
+    Proteus 8.16 also reports 'ROOT | \\x07 Root 1'. Control characters and
+    pipe separators are ignored, and the sheet name token is kept.
+    """
+    cleaned = clean_status_text(text)
+    if not cleaned:
         return None
-    # Prefer the last "Name - Title" pair; the message counter sits to the left.
-    matches = list(_SHEET_STATUS_RE.finditer(text.replace("|", " ")))
-    if not matches:
+    matches = list(_SHEET_STATUS_RE.finditer(cleaned))
+    if matches:
+        name = matches[-1].group(1).strip().split()[-1]
+        title = matches[-1].group(2).strip()
+        title = re.split(r"\s{2,}|\bx:", title, maxsplit=1, flags=re.I)[0].strip()
+        if name and title:
+            return name, title
+    tokens = [tok for tok in cleaned.split() if tok.lower() not in ("no", "messages", "message", "message(s)")]
+    if not tokens:
         return None
-    name = matches[-1].group(1).strip().split()[-1]
-    title = matches[-1].group(2).strip()
-    title = re.split(r"\s{2,}|\bx:", title, maxsplit=1, flags=re.I)[0].strip()
-    if not name or not title:
+    # 'ROOT Root 1' or 'Power Power stage': first token is the sheet name.
+    name = tokens[0]
+    title = " ".join(tokens[1:]) if len(tokens) > 1 else name
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,40}", name):
         return None
     return name, title
 
@@ -130,8 +150,8 @@ def sheet_status_matches(text, name, title=None):
         shown = {parsed[0].lower(), parsed[1].lower()}
         if any(item in shown or any(item in value or value in item for value in shown) for item in wanted):
             return True
-    blob = (text or "").lower()
-    return any(item in blob for item in wanted)
+    blob = clean_status_text(text).lower()
+    return any(re.search(r"\b" + re.escape(item) + r"\b", blob) for item in wanted)
 
 
 def _plausible_field(text):
@@ -153,7 +173,21 @@ def last_project():
 def _fail(message, **extra):
     payload = {"error": message, "verified": False}
     payload.update(extra)
+    _debug_failure(payload)
     return payload
+
+
+def _debug_failure(payload):
+    if os.environ.get("PROTEUS_MCP_DEBUG") != "1":
+        return
+    gui = get_gui()
+    dump = getattr(gui, "dump_debug", None)
+    if not callable(dump):
+        return
+    try:
+        payload["debug_dir"] = dump(payload)
+    except Exception as exc:
+        payload["debug_error"] = str(exc)
 
 
 def _ok(status, **extra):
@@ -695,12 +729,14 @@ def _pick_device(gui, query):
     if gui.dialog_open(dialog):
         return None, None, _fail("Pick Devices dialog stayed open.", chosen=chosen)
     items = gui.object_selector_items()
-    if items and not any(chosen.lower() in item.lower() for item in items):
+    if items and not any(chosen.lower() == item.strip().lower() or chosen.lower() in item.strip().lower().split() for item in items):
         return None, None, _fail(
             "Picked device is not in the object selector.",
             chosen=chosen,
             selector=items,
         )
+    if chosen.lower() in ("comb01",) or chosen.lower().endswith(".pdsprj"):
+        return None, None, _fail("Pick Devices selected the project name instead of a library part.", chosen=chosen)
     return chosen, substitution, None
 
 
@@ -729,12 +765,12 @@ def _picker_results(gui, dialog, query=""):
     wanted = (query or "").strip().lower()
     if not wanted:
         return items
-    # Ignore dialog chrome. Keep lines that contain the keyword or a known fallback.
+    # Whole tokens only. "res" must not match the window title word "Proteus".
     allowed = [wanted] + [item.lower() for item in LIBRARY_FALLBACKS.get(wanted.upper(), ())]
     kept = []
     for item in items:
-        low = item.lower()
-        if any(token in low for token in allowed):
+        tokens = re.findall(r"[a-z0-9][a-z0-9_.+-]*", item.lower())
+        if any(token in tokens for token in allowed):
             kept.append(item)
     return kept
 

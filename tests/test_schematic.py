@@ -7,6 +7,7 @@ import unittest
 from proteus_mcp.gui import set_gui
 from proteus_mcp.project_read import parse_dsn, read_project
 from proteus_mcp.schematic import (
+    _picker_results,
     cdb_root_name,
     choose_library_hit,
     parse_cursor_coords,
@@ -84,6 +85,8 @@ class SchematicToolTests(unittest.TestCase):
         self.assertEqual(parse_cursor_coords("x: +100.0 y: +0.0"), (100.0, 0.0))
         self.assertEqual(parse_cursor_coords("x: +800.0 +700.0"), (800.0, 700.0))
         self.assertEqual(parse_sheet_status("No Messages ROOT - Root sheet 1"), ("ROOT", "Root sheet 1"))
+        self.assertEqual(parse_sheet_status("ROOT | \u0007 Root 1"), ("ROOT", "Root 1"))
+        self.assertTrue(sheet_status_matches("ROOT | \u0007 Root 1", "ROOT"))
         self.assertTrue(sheet_status_matches("Power - Power stage", "Power", "Power stage"))
         self.assertFalse(sheet_status_matches("ROOT - Root sheet 1", "Power"))
 
@@ -234,6 +237,39 @@ class SchematicToolTests(unittest.TestCase):
         edited = tool_proteus_edit_component(self._args(ref=placed["ref"], value="2k2"))
         self.assertTrue(edited.get("verified"), edited)
         self.assertEqual(edited["value"], "2k2")
+
+    def test_picker_filter_ignores_proteus_window_title(self):
+        class _Gui:
+            def control(self, dialog, class_substr=None):
+                return None
+
+            def control_text(self, hwnd):
+                return ""
+
+            def screenshot_ocr(self, output_path=None):
+                return {"ocr_text": "Comb01.pdsprj - Proteus 8 Professional\nRES\nAND"}
+
+        kept = _picker_results(_Gui(), 1, "RES")
+        self.assertEqual(kept, ["RES"])
+        self.assertNotIn("Comb01.pdsprj - Proteus 8 Professional", kept)
+
+    def test_debug_dump_on_failure(self):
+        folder = tempfile.mkdtemp()
+        old = os.environ.get("PROTEUS_MCP_DEBUG")
+        os.environ["PROTEUS_MCP_DEBUG"] = "1"
+        self.addCleanup(lambda: os.environ.__setitem__("PROTEUS_MCP_DEBUG", old) if old is not None else os.environ.pop("PROTEUS_MCP_DEBUG", None))
+
+        def dump(payload):
+            path = os.path.join(folder, "fail.json")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(payload.get("error") or "")
+            return folder
+
+        self.gui.dump_debug = dump
+        result = tool_proteus_create_sheet(self._args(name=""))
+        self.assertIn("error", result)
+        self.assertEqual(result.get("debug_dir"), folder)
+        self.assertTrue(os.path.exists(os.path.join(folder, "fail.json")))
 
     def test_win32_gui_does_not_replace_sendinput_types(self):
         with open("proteus_mcp/win32_gui.py", encoding="utf-8") as handle:
