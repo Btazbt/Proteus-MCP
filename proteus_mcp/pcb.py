@@ -214,17 +214,18 @@ def tool_proteus_pcb_suggest_layout(args):
     for cap in caps:
         cap_nets = pin_nets.get(cap["ref"], set())
         grounded = any(_power_side(name) == "GND" for name in cap_nets)
-        partners = []
-        for component in components:
-            if component["ref"] == cap["ref"]:
-                continue
-            if pin_nets.get(component["ref"], set()) & cap_nets:
-                partners.append(component["ref"])
-        if grounded and partners:
+        signal = sorted(name for name in cap_nets if _power_side(name) != "GND")
+        if grounded and signal:
+            net_name = signal[0]
+            pins = sorted(
+                member for member in nets.get(net_name, [])
+                if not member.startswith("TERM:") and not member.startswith(cap["ref"] + ".")
+            )
             decoupling.append({
-                "ic": partners[0],
+                "net": net_name,
+                "pins": pins,
                 "capacitors": [cap["ref"]],
-                "reason": "This capacitor sits between a signal or supply net and GND, so keep it next to the part it filters.",
+                "reason": "This capacitor sits between " + net_name + " and GND.",
             })
 
     hints = {str(item).upper() for item in (args.get("high_current_nets") or [])}
@@ -246,7 +247,10 @@ def tool_proteus_pcb_suggest_layout(args):
     for group in groups:
         plan_lines.append(f"{group['name']}: {', '.join(group['parts'])}. {group['reason']}")
     for item in decoupling:
-        plan_lines.append(f"Decoupling for {item['ic']}: {', '.join(item['capacitors'])}.")
+        pins = ", ".join(item.get("pins") or []) or "no other pins"
+        plan_lines.append(
+            f"{', '.join(item['capacitors'])} decouples {item['net']} ({pins})."
+        )
     if high_current:
         plan_lines.append("Keep these power nets short and apart from signal traces: " + ", ".join(high_current) + ".")
     plan_lines.append("Route power and ground before signals. Use about 40-50 thou for power and 10-12 thou for signals.")

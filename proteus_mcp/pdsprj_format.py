@@ -56,13 +56,30 @@ TERMINAL_SYMBOLS: dict[str, str] = {
 }
 
 DEFAULT_WIRE_STYLE = (
-    b"\x00\xc0\x9e\x00\x00\x00\x40\x00\x00\x01\x00\x00\x00\x00\x00\x00"
-    b"\x00\x00\x02\x7fWIRE\x00"
+    b"\x00\xc0\x9e\x00\x00\x00\x40\x00\x00\x01\xff\xff\xff\x00\xff\xff"
+    b"\xff\x00\x02\x7fWIRE\x00"
 )
 DEFAULT_BUS_STYLE = (
-    b"\x00\xc0\x9e\x00\x00\x00\x40\x00\x00\x01\x00\x00\x00\x00\x00\x00"
-    b"\x00\x00\x02\x7fBUS WIRE\x00"
+    b"\x00\x50\x53\x02\x00\x00\x00\xc0\x00\x01\xff\xff\xff\x00\xff\xff"
+    b"\xff\x00\x02\x7fBUS WIRE\x00"
 )
+# Attribute bytes Proteus writes on hand-placed terminals.
+TERMINAL_ATTRIBUTES = {
+    "$TERGROUND": b"\x0d\x00\x00\x00\x00\x00",
+    "$TERPOWER": b"\x0d\x00\x00\x00\x00\x00",
+    "$TERINPUT": b"\x0a\x00\x00\x00\x00\x00",
+    "$TEROUTPUT": b"\x0b\x00\x00\x00\x00\x00",
+    "$TERDEFAULT": b"\x09\x00\x00\x00\x00\x00",
+    "$TERBUS": b"\x09\x00\x00\x00\x00\x00",
+}
+_LABEL_TRANSFORMS = {
+    "WIRE LABEL": b"\x00\x00\x00\x00\x00\x00",
+    "TERMINAL LABEL": b"\x00\x00\x00\x00\x08\x00",
+    "COMPONENT ID": b"\x00\x00\x00\x00\x00\x00",
+    "COMPONENT VALUE": b"\x00\x00\x02\x00\x00\x00",
+    "PROPERTIES": b"\x00\x00\x00\x00\x04\x00",
+    "SCRIPT": b"\x00\x00\x00\x00\x08\x00",
+}
 
 
 def _make_text_style(kind: str, visible: bool = True, height: int = 0x0003E030,
@@ -90,13 +107,22 @@ def _wire_label_position(points: list, label: str) -> tuple[int, int]:
 
 
 def make_text(text: str, x: int, y: int, kind: str, visible: bool = True,
-              transform: bytes = b"\x00\x00\x00\x00\x08\x00") -> dict[str, Any]:
+              transform: bytes | None = None) -> dict[str, Any]:
+    if transform is None:
+        transform = _LABEL_TRANSFORMS.get(kind, b"\x00\x00\x00\x00\x00\x00")
     return {
         "text": text,
         "xy": [int(x), int(y)],
         "transform": transform,
         "style": _make_text_style(kind, visible=visible),
     }
+
+
+def _wire_label_transform(points: list) -> bytes:
+    """Horizontal wire labels are unrotated. Vertical labels use the Proteus 90-degree transform."""
+    if len(points) >= 2 and points[0][0] == points[-1][0] and points[0][1] != points[-1][1]:
+        return b"\x84\x03\x00\x00\x00\x00"
+    return b"\x00\x00\x00\x00\x00\x00"
 
 
 class PdsprjError(Exception):
@@ -1453,6 +1479,45 @@ class PdsprjProject:
             k += 1
         return k
 
+    def _wire_style(self, objs, is_bus: bool) -> bytes:
+        wanted = b"BUS WIRE\x00" if is_bus else b"WIRE\x00"
+        for obj in objs:
+            if obj.get("type") == "wire" and obj.get("style", b"").endswith(wanted):
+                if bool(obj.get("flags") & 1) == bool(is_bus):
+                    return obj["style"]
+        for sec in self.dsn.sections:
+            for obj in sec.objects or []:
+                if obj.get("type") == "wire" and obj.get("style", b"").endswith(wanted):
+                    if bool(obj.get("flags") & 1) == bool(is_bus):
+                        return obj["style"]
+        return DEFAULT_BUS_STYLE if is_bus else DEFAULT_WIRE_STYLE
+
+    def _wire_label_template(self, objs):
+        for obj in objs:
+            if obj.get("type") == "wire":
+                for label in obj.get("labels") or []:
+                    if b"WIRE LABEL" in (label.get("style") or b""):
+                        return label
+        for sec in self.dsn.sections:
+            for obj in sec.objects or []:
+                if obj.get("type") != "wire":
+                    continue
+                for label in obj.get("labels") or []:
+                    if b"WIRE LABEL" in (label.get("style") or b""):
+                        return label
+        return None
+
+    def _terminal_template(self, device: str, donor=None):
+        pools = [self]
+        if donor is not None:
+            pools.append(donor if isinstance(donor, PdsprjProject) else PdsprjProject.open(donor))
+        for project in pools:
+            for sec in project.dsn.sections:
+                for obj in sec.objects or []:
+                    if obj.get("type") == "terminal" and obj.get("device") == device:
+                        return obj
+        return None
+
     def _new_identity(self) -> int:
         used = set()
         for sec in self.dsn.sections:
@@ -1539,6 +1604,9 @@ class PdsprjProject:
                 continue
             rot, mir = _decode_transform(o["transform"])
             cx, cy = _terminal_conn_point(o)
+            wire = o["pointers"][0]
+            if not wire:
+                wire = self._wire_at_point(sec, cx, cy)
             out.append({
                 "device": o["device"],
                 "label": o["label"]["text"],
@@ -1548,10 +1616,22 @@ class PdsprjProject:
                 "conn_y": cy,
                 "rotation": rot / 10.0,
                 "mirror": mir,
-                "wire": o["pointers"][0],
+                "wire": wire,
                 "sheet": de.name,
             })
         return out
+
+    def _wire_at_point(self, sec, x, y) -> int:
+        for obj in sec.objects or []:
+            if obj.get("type") != "wire":
+                continue
+            points = obj.get("points") or []
+            for start, end in zip(points, points[1:]):
+                if start[0] == end[0] == int(x) and min(start[1], end[1]) <= int(y) <= max(start[1], end[1]):
+                    return obj["start"]
+                if start[1] == end[1] == int(y) and min(start[0], end[0]) <= int(x) <= max(start[0], end[0]):
+                    return obj["start"]
+        return 0
 
     def labels(self, sheet: int | str = 0) -> list[dict[str, Any]]:
         de, sec = self._resolve_section(sheet)
@@ -2079,13 +2159,16 @@ class PdsprjProject:
         labels = []
         if label:
             mid = _wire_label_position(points, label)
-            labels.append(make_text(label, mid[0], mid[1], "WIRE LABEL", visible=True))
+            labels.append(make_text(
+                label, mid[0], mid[1], "WIRE LABEL", visible=True,
+                transform=_wire_label_transform(points),
+            ))
 
         wire = {
             "type": "wire",
             "start": wkey,
             "flags": 1 if is_bus else 0,
-            "style": DEFAULT_BUS_STYLE if is_bus else DEFAULT_WIRE_STYLE,
+            "style": self._wire_style(objs, is_bus),
             "labels": labels,
             "points": [[int(x), int(y)] for x, y in points],
             "pointers": [],
@@ -2168,14 +2251,19 @@ class PdsprjProject:
 
         lx = int(x) + (0 if sym_name == "$TERGROUND" else GRID)
         ly = int(y) - 50_800
+        template = self._terminal_template(sym_name, donor)
+        label_record = make_text(label, lx, ly, "TERMINAL LABEL", visible=bool(label))
+        if template is not None:
+            label_record["style"] = template["label"]["style"]
+            label_record["transform"] = template["label"]["transform"]
         term = {
             "type": "terminal",
             "start": 0,
             "origin": [int(x), int(y)],
             "transform": _encode_transform(round(rotation * 10), mirror),
             "device": sym_name,
-            "attributes": b"\x00\x00\x00\x00\x00\x00",
-            "label": make_text(label, lx, ly, "TERMINAL LABEL", visible=bool(label)),
+            "attributes": (template or {}).get("attributes") or TERMINAL_ATTRIBUTES.get(sym_name, b"\x0d\x00\x00\x00\x00\x00"),
+            "label": label_record,
             "pointers": [0],
         }
         objs.append(term)
@@ -2219,7 +2307,14 @@ class PdsprjProject:
             lx, ly = _wire_label_position(w["points"], label)
         else:
             lx, ly = int(x), int(y)
-        w["labels"].append(make_text(label, lx, ly, "WIRE LABEL", visible=True))
+        label_record = make_text(
+            label, lx, ly, "WIRE LABEL", visible=True,
+            transform=_wire_label_transform(w["points"]),
+        )
+        donor_label = self._wire_label_template(objs)
+        if donor_label is not None:
+            label_record["style"] = donor_label["style"]
+        w["labels"].append(label_record)
         return {"wire_index": wire_index, "wire_id": w["start"], "label": label, "x": lx, "y": ly, "sheet": de.name}
 
     # (i) Add a text note (script/notes block kind 0x02)

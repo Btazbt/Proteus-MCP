@@ -174,6 +174,54 @@ class SchematicToolTests(unittest.TestCase):
         saved = tool_proteus_save_project(self._args())
         self.assertTrue(saved.get("verified"), saved)
 
+    def test_written_records_match_donor_label_layout(self):
+        donor = PdsprjProject.open(self.donor)
+        _, donor_sec = donor._resolve_section(0)
+        donor_comp = next(obj for obj in donor_sec.objects if obj["type"] == "component")
+        placed = tool_proteus_place_device(self._args(device="RES", x=4 * GRID, y=2 * GRID, ref="R7", value="10k"))
+        self.assertTrue(placed.get("verified"), placed)
+        project = PdsprjProject.open(self.path)
+        _, section = project._resolve_section(0)
+        written = next(obj for obj in section.objects if obj["type"] == "component" and obj["labels"][0]["text"] == "R7")
+        for index in range(4):
+            self.assertEqual(written["labels"][index]["style"], donor_comp["labels"][index]["style"])
+            self.assertEqual(written["labels"][index]["transform"], donor_comp["labels"][index]["transform"])
+        self.assertEqual(written["props"], donor_comp["props"])
+        self.assertNotIn("<TEXT>", [label["text"] for label in written["labels"]])
+
+        tool_proteus_draw_wire(self._args(points=[[0, 0], [4 * GRID, 0]]))
+        labeled = tool_proteus_place_net_label(self._args(name="CLAMP", wire_index=0))
+        self.assertTrue(labeled.get("verified"), labeled)
+        terminal = tool_proteus_place_terminal(self._args(kind="ground", x=-4 * GRID, y=-2 * GRID, name="GND"))
+        self.assertTrue(terminal.get("verified"), terminal)
+        project = PdsprjProject.open(self.path)
+        _, section = project._resolve_section(0)
+        wire = next(obj for obj in section.objects if obj["type"] == "wire" and obj["labels"])
+        self.assertEqual(wire["labels"][0]["text"], "CLAMP")
+        self.assertEqual(wire["labels"][0]["transform"], b"\x00\x00\x00\x00\x00\x00")
+        self.assertIn(b"WIRE LABEL", wire["labels"][0]["style"])
+        self.assertEqual(wire["style"], b"\x00\xc0\x9e\x00\x00\x00\x40\x00\x00\x01\xff\xff\xff\x00\xff\xff\xff\x00\x02\x7fWIRE\x00")
+        term = next(obj for obj in section.objects if obj["type"] == "terminal")
+        self.assertEqual(term["label"]["text"], "GND")
+        self.assertEqual(term["attributes"], b"\x0d\x00\x00\x00\x00\x00")
+        self.assertEqual(term["label"]["transform"], b"\x00\x00\x00\x00\x08\x00")
+        self.assertIn(b"TERMINAL LABEL", term["label"]["style"])
+
+    def test_terminal_wire_field_follows_the_connected_wire(self):
+        tool_proteus_place_device(self._args(device="RES", x=0, y=0, ref="R1"))
+        placed = tool_proteus_place_terminal(self._args(
+            kind="input", x=-6 * GRID, y=0, name="GPIO_IN", connect_ref="R1", connect_pin="1",
+        ))
+        self.assertTrue(placed.get("verified"), placed)
+        project = PdsprjProject.open(self.path)
+        _, section = project._resolve_section(0)
+        terminal = next(obj for obj in section.objects if obj["type"] == "terminal")
+        terminal["pointers"][0] = 0
+        project.save(self.path)
+        report = tool_proteus_read_schematic(self._args())
+        self.assertTrue(report["terminals"][0]["wire"], report["terminals"])
+        self.assertEqual(report["terminals"][0]["wire"], report["wires"][0]["id"])
+
     def test_place_uses_donor_index_without_explicit_path(self):
         args = {"project_path": self.path, "samples_dir": self.folder, "device": "RES", "x": 0, "y": 0}
         placed = tool_proteus_place_device(args)

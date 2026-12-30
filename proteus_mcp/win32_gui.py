@@ -237,6 +237,97 @@ class WindowsGui(SchematicGui):
             return None
         return self._target["hwnd"]
 
+    def pcb_layout_active(self):
+        """True when the Proteus window title or the selected tab is PCB Layout."""
+        from proteus_mcp import server
+        hwnd = self._hwnd()
+        title = ""
+        if hwnd:
+            title = _window_text(hwnd)
+        if server._tab_kind(title) == "pcb":
+            return True
+        if not hwnd:
+            return False
+        for child in server.proteus_child_controls(hwnd):
+            if child.get("class") != "SysTabControl32":
+                continue
+            texts, current = server._tab_texts(child["hwnd"])
+            if 0 <= current < len(texts) and server._tab_kind(texts[current]) == "pcb":
+                return True
+        return False
+
+    def select_pcb_tab(self):
+        """Select the PCB Layout tab. Already being on that tab counts as success."""
+        from proteus_mcp import server
+        if not self._hwnd():
+            target, err = server._prepare("pcb", require_schematic=False)
+            if err or not target:
+                return False
+            self._target = target
+        if self.pcb_layout_active():
+            return True
+        hwnd = self._hwnd()
+        if self._select_tab_by_text(hwnd, "PCB Layout"):
+            time.sleep(0.5)
+            if self.pcb_layout_active():
+                return True
+        if self.invoke_menu("View", "PCB Layout"):
+            time.sleep(0.4)
+            if self.pcb_layout_active():
+                return True
+        if self._click_named_control(hwnd, "PCB Layout"):
+            time.sleep(0.5)
+            if self.pcb_layout_active():
+                return True
+        return self.pcb_layout_active()
+
+    def _select_tab_by_text(self, hwnd, caption):
+        from proteus_mcp import server
+        wanted = caption.lower()
+        for child in server.proteus_child_controls(hwnd):
+            text = (child.get("text") or "").strip()
+            if text.lower() == wanted or wanted in text.lower():
+                left, top, right, bottom = child["rect"]
+                if right > left and bottom > top:
+                    server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+                    return True
+            if child.get("class") != "SysTabControl32":
+                continue
+            texts, _current = server._tab_texts(child["hwnd"])
+            for index, label in enumerate(texts):
+                if wanted not in (label or "").lower():
+                    continue
+                user32.SendMessageW(child["hwnd"], 0x130C, index, 0)  # TCM_SETCURSEL
+                parent = user32.GetParent(child["hwnd"]) or hwnd
+                ctrl_id = user32.GetDlgCtrlID(child["hwnd"])
+
+                class NMHDR(ctypes.Structure):
+                    _fields_ = [
+                        ("hwndFrom", wintypes.HWND),
+                        ("idFrom", ctypes.c_size_t),
+                        ("code", ctypes.c_int),
+                    ]
+
+                notify = NMHDR(child["hwnd"], ctrl_id, -551)  # TCN_SELCHANGE
+                user32.SendMessageW(parent, 0x004E, ctrl_id, ctypes.addressof(notify))  # WM_NOTIFY
+                server._click_tab(child["hwnd"], index)
+                return True
+        return False
+
+    def _click_named_control(self, hwnd, caption):
+        from proteus_mcp import server
+        wanted = caption.lower()
+        for child in server.proteus_child_controls(hwnd):
+            text = (child.get("text") or "").strip().lower()
+            if wanted not in text:
+                continue
+            left, top, right, bottom = child["rect"]
+            if right <= left or bottom <= top:
+                continue
+            server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+            return True
+        return False
+
     def invoke_menu(self, *path):
         hwnd = self._hwnd()
         if not hwnd:

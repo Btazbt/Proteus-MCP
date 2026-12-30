@@ -94,7 +94,7 @@ class PcbOfflineTests(unittest.TestCase):
             "project_path": self.path,
             "donor_path": cap,
             "device": "CAP",
-            "x": 0,
+            "x": 6 * GRID,
             "y": 6 * GRID,
             "ref": "C1",
             "value": "100p",
@@ -116,18 +116,16 @@ class PcbOfflineTests(unittest.TestCase):
         self.assertTrue(together, plan["groups"])
         self.assertNotIn("VIN_12V", plan["high_current_nets"])
         self.assertNotIn("GND", plan["high_current_nets"])
+        # CLAMP runs from D1 pin 2 to D2 pin 1. Land the capacitor on that wire.
         grounded = tool_proteus_draw_wire({
             "project_path": self.path,
-            "from_ref": "C1",
-            "from_pin": "1",
-            "to_ref": "D2",
-            "to_pin": "2",
+            "points": [[4 * GRID, 6 * GRID], [4 * GRID, 0]],
         })
         self.assertTrue(grounded.get("verified"), grounded)
         gnd = tool_proteus_place_terminal({
             "project_path": self.path,
             "kind": "ground",
-            "x": -4 * GRID,
+            "x": 10 * GRID,
             "y": 6 * GRID,
             "name": "GND",
             "connect_ref": "C1",
@@ -137,6 +135,9 @@ class PcbOfflineTests(unittest.TestCase):
         plan = tool_proteus_pcb_suggest_layout({"project_path": self.path})
         self.assertTrue(plan.get("decoupling"), plan)
         self.assertIn("C1", plan["decoupling"][0]["capacitors"])
+        self.assertEqual(plan["decoupling"][0]["net"], "CLAMP")
+        self.assertTrue(any(pin.startswith("D1.") or pin.startswith("D2.") for pin in plan["decoupling"][0]["pins"]))
+        self.assertNotIn("ic", plan["decoupling"][0])
 
     def test_auto_place_requires_board_outline(self):
         result = tool_proteus_pcb_auto_place({"project_path": self.path})

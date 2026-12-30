@@ -818,48 +818,49 @@ def _offset_component_labels(project, sheet, ref, donor=None, device=None):
     else:
         target["labels"][0]["xy"] = [min_x, max_y + ref_clear]
         target["labels"][1]["xy"] = [min_x, min_y - GRID // 2 - _TEXT_HEIGHT]
-    _hide_placeholder_labels(target)
-    _nudge_labels_clear(project, sheet, match, target)
+    if (target["labels"][1].get("text") or "") == "<TEXT>":
+        target["labels"][1]["text"] = match.get("value") or target["labels"][1]["text"]
     target["labels"][2]["xy"] = [min_x, min_y - GRID]
     target["labels"][3]["xy"] = [min_x, min_y - 2 * GRID]
+    _tidy_sheet_labels(project, sheet)
 
 
-def _hide_placeholder_labels(component):
-    """Proteus draws an empty visible label as the literal text <TEXT>."""
-    for label in component.get("labels") or []:
-        text = (label.get("text") or "").strip()
-        if text and text != "<TEXT>":
-            continue
-        label["text"] = ""
-        style = bytearray(label.get("style") or b"")
-        if len(style) > 15:
-            style[15] = 0
-            label["style"] = bytes(style)
+def _label_hits(label, obstacles):
+    text = label.get("text") or ""
+    if not text or text == "<TEXT>":
+        return False
+    box = _label_box(label["xy"][0], label["xy"][1], text)
+    # Proteus anchors can sit on either edge of the glyphs, so test both sides.
+    flipped = (box[0], label["xy"][1] - _TEXT_HEIGHT, box[2], label["xy"][1])
+    return any(_boxes_overlap(box, other) or _boxes_overlap(flipped, other) for other in obstacles)
 
 
-def _nudge_labels_clear(project, sheet, placed, target):
-    others = []
-    for component in project.components(sheet):
-        if component.get("ref") == placed.get("ref"):
-            continue
-        others.append(_component_body_box(project, component))
+def _tidy_sheet_labels(project, sheet):
+    """Move ref and value labels off neighboring bodies and labels already on the sheet."""
     _, sec = project._resolve_section(sheet)
-    for obj in sec.objects or []:
-        if obj is target or obj.get("type") != "component":
-            continue
-        for label in obj.get("labels") or []:
-            if label.get("text"):
-                others.append(_label_box(label["xy"][0], label["xy"][1], label["text"]))
-    for _ in range(6):
-        moved = False
+    components = [obj for obj in sec.objects or [] if obj.get("type") == "component"]
+    bodies = {}
+    for component in project.components(sheet):
+        bodies[component.get("ref")] = _component_body_box(project, component)
+    placed_labels = []
+    for component in components:
+        ref = component["labels"][0]["text"]
+        obstacles = [box for other, box in bodies.items() if other != ref]
+        obstacles.extend(placed_labels)
         for index in (0, 1):
-            label = target["labels"][index]
-            box = _label_box(label["xy"][0], label["xy"][1], label.get("text") or "")
-            if any(_boxes_overlap(box, other) for other in others):
+            label = component["labels"][index]
+            for _ in range(8):
+                if not _label_hits(label, obstacles):
+                    break
                 label["xy"][1] += GRID // 2
-                moved = True
-        if not moved:
-            return
+            if label.get("text"):
+                placed_labels.append(_label_box(label["xy"][0], label["xy"][1], label["text"]))
+                placed_labels.append((
+                    label["xy"][0],
+                    label["xy"][1] - _TEXT_HEIGHT,
+                    label["xy"][0] + _text_width(label["text"]) + _LABEL_GAP,
+                    label["xy"][1],
+                ))
 
 
 def _offset_terminal_label(project, sheet, x, y):
@@ -899,8 +900,10 @@ def _offset_wire_label(project, sheet, label, wire_index=None):
             mid_y = (start[1] + end[1]) // 2
             if start[1] == end[1]:
                 item["xy"] = [mid_x, start[1] + 127000]
+                item["transform"] = b"\x00\x00\x00\x00\x00\x00"
             else:
                 item["xy"] = [start[0] + 127000, mid_y]
+                item["transform"] = b"\x84\x03\x00\x00\x00\x00"
 
 
 def tool_proteus_place_device(args):
@@ -1449,7 +1452,11 @@ def tool_proteus_save_project(args):
         return err
     try:
         sheets = project.sheets()
-    except PdsprjError as exc:
+        for sheet in sheets:
+            if sheet.get("decoded"):
+                _tidy_sheet_labels(project, sheet["index"])
+        project.save(path)
+    except (PdsprjError, OSError) as exc:
         return _fail(str(exc), project_path=path)
     return _ok(
         "saved",

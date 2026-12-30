@@ -57,12 +57,6 @@ def _run_pcb_tool(args, menu_tail, dialog_needles, count_keys):
     if gui is None:
         return {"error": "PCB tools are only supported on Windows.", "verified": False, "hardware_tested": False}
     path = args.get("project_path")
-    if path and not _layout_present(path) and not args.get("board_outline"):
-        return {
-            "error": "No PCB layout with a board outline was found. Open PCB Layout, draw the board edge, save, then run this tool again.",
-            "verified": False,
-            "hardware_tested": False,
-        }
     from proteus_mcp import server
     target, err = server._prepare("pcb", require_schematic=False)
     if err:
@@ -75,13 +69,21 @@ def _run_pcb_tool(args, menu_tail, dialog_needles, count_keys):
         return {"error": crash, "status": "pcb_crashed", "verified": False, "hardware_tested": False}
 
     switched = False
-    if hasattr(gui, "invoke_menu"):
-        switched = bool(gui.invoke_menu("View", "PCB Layout") or gui.invoke_menu("Tools", "PCB Layout"))
-    if not switched and hasattr(gui, "select_pcb_tab"):
+    if hasattr(gui, "pcb_layout_active") and gui.pcb_layout_active():
+        switched = True
+    elif hasattr(gui, "select_pcb_tab"):
         switched = bool(gui.select_pcb_tab())
+    elif hasattr(gui, "invoke_menu"):
+        switched = bool(gui.invoke_menu("View", "PCB Layout"))
     if not switched:
         return {
-            "error": "Could not switch to the PCB Layout tab. Open the layout and draw a board outline first.",
+            "error": "Could not switch to the PCB Layout tab.",
+            "verified": False,
+            "hardware_tested": False,
+        }
+    if path and not _layout_present(path) and not args.get("board_outline"):
+        return {
+            "error": "No PCB layout with a board outline was found. Open PCB Layout, draw the board edge, save, then run this tool again.",
             "verified": False,
             "hardware_tested": False,
         }
