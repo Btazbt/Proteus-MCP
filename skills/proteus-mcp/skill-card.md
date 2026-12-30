@@ -1,5 +1,5 @@
 ## Description: <br>
-Control Proteus 8 Professional EDA via MCP — inspect .pdsprj projects, launch schematics, control interactive simulation (F12/Shift+Pause/Pause), search sample circuits, and run batch SPICE simulations. <br>
+Control Proteus 8 Professional EDA via MCP — inspect .pdsprj projects, launch schematics, edit an open ISIS schematic, control interactive simulation (F12/Shift+Pause/Pause), search sample circuits, and run batch SPICE simulations. <br>
 
 This skill is ready for commercial/non-commercial use. <br>
 

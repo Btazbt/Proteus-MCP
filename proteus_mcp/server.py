@@ -950,12 +950,29 @@ _BLOCKING_DIALOG_MARKERS = (
     "do you want reports",
 )
 
+_CRASH_DIALOG_MARKERS = (
+    "fatal error",
+    "internal exception",
+    "access violation",
+    "crash report",
+    "proteus has stopped",
+)
+
 
 def blocking_dialog_title(titles):
     """Return the first title that is a known Proteus modal, or None."""
     for title in titles or []:
         low = (title or "").lower()
         if any(marker in low for marker in _BLOCKING_DIALOG_MARKERS):
+            return title
+    return None
+
+
+def crash_dialog_title(titles):
+    """Return the first title or body that is a Proteus crash dialog, or None."""
+    for title in titles or []:
+        low = (title or "").lower()
+        if any(marker in low for marker in _CRASH_DIALOG_MARKERS):
             return title
     return None
 
@@ -1013,6 +1030,18 @@ def _blocking_dialog(windows):
     return None
 
 
+def _crash_dialog(windows):
+    for window in windows or []:
+        title = window.get("title") or ""
+        body = ""
+        if IS_WINDOWS and window.get("hwnd"):
+            body = _dialog_body(window["hwnd"])
+        hit = crash_dialog_title([title, body])
+        if hit:
+            return title or hit, body or title or hit
+    return None
+
+
 def tool_proteus_launch(args):
     """Launch Proteus 8 Professional, optionally loading a .pdsprj project file."""
     if not IS_WINDOWS:
@@ -1029,6 +1058,11 @@ def tool_proteus_launch(args):
         if not p.exists():
             return {"error": f"Project file not found: {project_path}"}
         cmd.append(str(p))
+        try:
+            from proteus_mcp.schematic import remember_project
+            remember_project(str(p))
+        except ImportError:
+            pass
 
     existing = {window["hwnd"] for window in find_proteus_windows()}
     proc = subprocess.Popen(cmd)
@@ -1044,6 +1078,18 @@ def tool_proteus_launch(args):
         owned = [window for window in wins if window["pid"] == proc.pid]
         fresh = [window for window in wins if window["hwnd"] not in existing]
         candidates = owned or fresh
+        crash = _crash_dialog(candidates)
+        if crash:
+            title, body = crash
+            return {
+                "error": body or title,
+                "status": "launch_crashed",
+                "pid": proc.pid,
+                "project": project_path or "blank",
+                "dialog_title": title,
+                "dialog_text": body,
+                "active_windows": candidates,
+            }
         dialog = _blocking_dialog(candidates)
         if dialog and dismiss:
             for window in candidates:
@@ -2432,6 +2478,13 @@ TOOLS = [
     },
 ]
 
+try:
+    from proteus_mcp.schematic import SCHEMATIC_TOOLS
+except ImportError:  # running server.py as a loose file
+    from schematic import SCHEMATIC_TOOLS
+
+TOOLS.extend(SCHEMATIC_TOOLS)
+
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 
 
@@ -2456,7 +2509,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.5"
+                    "version": "1.0.6"
                 }
             }
         })

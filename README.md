@@ -2,9 +2,9 @@
 
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Btazbt/Proteus-MCP/badge)](https://scorecard.dev/viewer/?uri=github.com/Btazbt/Proteus-MCP)
 
-MCP server that lets AI assistants drive Labcenter Proteus 8 on Windows: launch projects, run interactive VSM simulation, inspect `.pdsprj` files, and run ProSPICE.
+MCP server that lets AI assistants drive Labcenter Proteus 8 on Windows: launch projects, edit a `.pdsprj` schematic on disk, run interactive VSM simulation, inspect projects, and run ProSPICE.
 
-The server speaks stdio JSON-RPC (MCP). It finds the Proteus install, focuses the schematic window, and sends the same keyboard shortcuts the VSM manual documents. There is no official Proteus API.
+The server speaks stdio JSON-RPC (MCP). Simulation control finds the Proteus install, focuses the schematic window, and sends the keyboard shortcuts the VSM manual documents. Schematic edits read and write the project archive. There is no official Proteus API.
 
 ## Provenance
 
@@ -19,9 +19,9 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.5 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.6 is the maintained line in this repository.
 
-Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz). The Python reader in this repository is separate from that project.
+Headless reading and writing of `.pdsprj` files follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz) and [Xedygen/proteus-mcp](https://github.com/Xedygen/proteus-mcp) (MIT). [maneeshacooray/proteus-veiwer](https://github.com/maneeshacooray/proteus-veiwer) was used only as a read-only format reference; no code was copied from it. The specification is [`docs/PDSPRJ_FORMAT.md`](docs/PDSPRJ_FORMAT.md). The Python module in this repository is separate from those projects.
 
 ## Requirements
 
@@ -30,7 +30,7 @@ Headless reading of `.pdsprj` sheets, parts and nets follows the format notes in
 - Python 3.12.
 - Node.js 18 or newer, when you use the npm launcher.
 
-`proteus_inspect_project` only reads the project zip, so that tool runs on any host that has the file.
+`proteus_inspect_project`, `proteus_read_project`, and the schematic file tools only touch the `.pdsprj` archive, so they run on any host that has the file. Close the project in Proteus before editing it.
 
 ## Install
 
@@ -148,6 +148,17 @@ Tool results are JSON objects. Failures use an `error` string.
 | `proteus_collect_clock_digits` | `known` (optional), `steps` (optional) | pauses, learns, then resumes and pauses a few times to merge digits that were not on the first frame. Does not invent digits |
 | `proteus_run_for` | `seconds` (required), `timeout_seconds` (optional) | starts with the F12 tool and pauses from the sim clock. `elapsed_seconds` is the pause clock minus the clock read before F12. `clock_seconds` is the absolute clock. When the clock cannot be read, the status is `paused_sim_time_unknown` |
 | `proteus_screenshot` | `output_path` (optional PNG path) | `saved` and the PNG path, plus the OCR text of that capture |
+| `proteus_read_schematic` | `project_path` (required), `sheet` (optional index, DSN name, or title) | sheets, components, wires, nets, terminals, labels, and notes |
+| `proteus_create_sheet` | `project_path` (required), `name` or `title` | `sheet_created`. The new sheet has no border. The sheet becomes the active sheet |
+| `proteus_switch_sheet` | `project_path`, `name` or `sheet`, optional `title` | `sheet_selected`. Later edits use that sheet. `title` renames the sheet in `ROOT.CDB` |
+| `proteus_place_device` | `device`, `x`, `y`, `project_path`, optional `ref`, `value`, `rotation`, `sheet`, `donor_path` | `device_placed`. The device is cloned from a donor project that already places it |
+| `proteus_edit_component` | `ref`, `project_path`, `new_ref`, `value`, `properties`, `sheet` | `component_edited` after the file re-read shows the change |
+| `proteus_draw_wire` | `from_ref`, `from_pin`, `to_ref`, `to_pin`, or `points`, plus `project_path` | `wire_drawn` when the re-read puts the pins on one net |
+| `proteus_place_terminal` | `kind`, `x`, `y`, `project_path`, optional `name`, `connect_ref`, `connect_pin` | `terminal_placed` |
+| `proteus_place_net_label` | `name`, `project_path`, `wire_index` or `x` and `y` | `net_label_placed` |
+| `proteus_add_note` | `text`, `x`, `y`, `project_path` | `note_added` |
+| `proteus_save_project` | `project_path` | `saved` after the file re-reads. Edits are already on disk |
+| `proteus_delete_component` | `ref`, `project_path` | `component_deleted` when the reference is gone from the re-read |
 
 `proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.
 
@@ -156,6 +167,43 @@ Tool results are JSON objects. Failures use an `error` string.
 Stopped simulation text is `VSM debugging session has ended.` Other unrecognized status-bar text stays `unknown`.
 
 `state_before` and `state_after` are `running`, `paused`, `stopped`, or `unknown`.
+
+Schematic coordinates are the same 10 nm units stored in the `.pdsprj` file (`0.1` inch = `254000`). Each schematic edit refuses a file that looks open in `PDS.EXE`, or that has a lock file, unless `force` is true. The first edit writes `<name>.bak.YYYYMMDD-N`. The write is atomic, and the tool returns `verified: true` only after the file re-parses and the change is present.
+
+`proteus_place_device` needs a donor project that already places that device. The donor index scans `PROTEUS_SAMPLES`, or `PROTEUS_DATA\SAMPLES`, or `C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\SAMPLES`, plus any paths in `PROTEUS_DONORS`. Pass `donor_path` to skip the index. If the target project already places the device, that project is the donor. If the device is missing, the error lists the closest donor devices. Pass `substitute: true` to place the first of those instead. When `value` is omitted, the donor component's value is kept.
+
+Pin arguments that are strings match the pin name or pin number. A JSON integer is a zero-based pin index. `proteus_draw_wire` succeeds only when those specific pins share a net.
+
+Wire ids are hashes of the wire endpoints and the pins or terminals connected to that wire. `proteus_read_schematic`, `proteus_draw_wire`, and `proteus_place_terminal` report the same id. The id stays the same when a later edit moves other objects in the file. It changes only when that wire's endpoints or connections change.
+
+Projects with `ROOT.CDB` older than version 7, or with a `PROJECT.XML` release older than Proteus 8.16, can be read. Sheet title changes are allowed. Any edit that adds, changes, or removes schematic objects is refused with `Project is in an older Proteus format (CDB v2). Open and save it in Proteus 8.16 first.` The version in that message is the file's CDB version.
+
+The active sheet is stored in `%LOCALAPPDATA%\proteus_mcp\active_sheets.json`, or under `PROTEUS_MCP_STATE`. `proteus_launch` returns an error when the window is a Fatal Error, Internal Exception, or Labcenter crash-report dialog.
+
+## Known schematic gaps
+
+- Wiring into the middle of an existing wire, which would split it at a T-junction, is not supported. Connect pin to pin, or draw a polyline between free points.
+- A part can be placed only when some donor project contains a placed instance of that device.
+- `0x28` graph records and legacy `0x00` probe records are preserved verbatim. They are not decoded, and a sheet that contains them cannot be edited.
+- A sheet created by `proteus_create_sheet` has no border.
+
+## Schematic hardware test
+
+Close the project in Proteus before these steps. Use a scratch copy. After each edit, the tool result must say `verified: true`. Then launch the file and confirm Proteus opens it without a repair dialog.
+
+1. `proteus_read_schematic` on the scratch project. The root sheet title is unchanged.
+2. `proteus_create_sheet` with `title` `Power stage`. Re-read lists the new title. The root sheet title stays the same.
+3. `proteus_switch_sheet` to `Power stage`, then rename it with `title`.
+4. `proteus_place_device` `RES` at a clear coordinate with `rotation` `90`. Re-read shows the resistor at that rotation.
+5. `proteus_edit_component` changes that resistor's reference and value.
+6. Place a second resistor and `proteus_draw_wire` between one pin of each. Re-read puts both pins on one net.
+7. `proteus_place_terminal` `ground` and `output` named `SENSE`.
+8. `proteus_place_net_label` `NETA` on the wire from step 6.
+9. `proteus_add_note` with a short text note.
+10. `proteus_delete_component` on the edited resistor, then `proteus_save_project`.
+11. `proteus_launch` the edited file. Proteus opens it, and a later Proteus save still re-reads.
+
+Running a simulation writes sim state into the project file. Compare sheets, parts, and nets, not the raw file bytes.
 
 ## Keyboard and status
 
@@ -207,6 +255,6 @@ See [SECURITY.md](SECURITY.md). Report vulnerabilities through the Security tab 
 
 MIT. Copyright (c) 2026 Shofiyul Qalby. Copyright (c) 2026 Brian C Thompson. See [LICENSE](LICENSE).
 
-The `.pdsprj` record layout used by `proteus_read_project` is credited to Fretzzz, Copyright (c) 2026 Fretzzz, MIT, https://github.com/Fretzzz/proteus-mcp.
+The `.pdsprj` record layout is credited to Fretzzz, Copyright (c) 2026 Fretzzz, MIT, https://github.com/Fretzzz/proteus-mcp, and to Xedygen/proteus-mcp, MIT, https://github.com/Xedygen/proteus-mcp. maneeshacooray/proteus-veiwer was consulted as a format reference only.
 
 Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby.

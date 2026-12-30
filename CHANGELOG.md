@@ -1,5 +1,53 @@
 # Changelog
 
+## 1.0.6
+
+### Changed
+
+- Schematic editing writes the `.pdsprj` file directly. The GUI-click implementations of the editing tools are removed. `proteus_launch`, simulation, screenshot, and close still drive the Proteus window.
+- `proteus_switch_sheet` selects the active sheet for later edits and can rename the sheet title in `ROOT.CDB`.
+- Edits refuse a project that looks open in Proteus unless `force` is true, write a dated backup before the first edit, replace the file atomically, and re-parse it before returning `verified: true`.
+- `proteus_place_device` clones a placed device from a donor project. The donor index scans the Proteus samples folder and `PROTEUS_DONORS`.
+
+### Added
+
+- `proteus_read_schematic` returns sheets, components, wires, nets, terminals, labels, and notes.
+- `proteus_mcp/pdsprj_format.py` and [`docs/PDSPRJ_FORMAT.md`](docs/PDSPRJ_FORMAT.md). Format notes are credited to Fretzzz/proteus-mcp and Xedygen/proteus-mcp (both MIT). maneeshacooray/proteus-veiwer was a read-only reference.
+- Known gaps: no T-junction split of an existing wire; a part needs a donor that already places it; `0x28` graph records and legacy `0x00` probe records are kept verbatim; a new sheet has no border.
+
+### Fixed
+
+Hardware test of `18c7697` on Proteus 8.16:
+
+- Edits that change schematic objects are refused on CDB versions before 7, and on older `PROJECT.XML` releases. Those writes previously reported `verified: true` and then crashed Proteus. Sheet title changes remain allowed.
+- Pin strings match pin name or number. JSON integers are zero-based indexes. Wire verification checks the requested pins, not merely the two components.
+- `proteus_launch` returns an error for Fatal Error, Internal Exception, and crash-report dialogs.
+- Omitting `value` keeps the donor value. Component, terminal, and net labels are placed outside the rotated symbol or wire.
+- A missing donor device lists the closest donor devices. `substitute: true` places the first suggestion.
+- The active sheet is saved per project. `proteus_draw_wire` returns the wire id that `proteus_read_schematic` reports. `proteus_create_sheet` stores both `name` and `title`, and leaves the root sheet unchanged.
+- Component labels sit outside the rotated symbol body, with room for the text width. Net labels sit half a grid off the wire. `proteus_place_terminal` returns the saved wire id. BAT85 suggestions prefer Schottky diodes and omit unrelated parts such as AT89C51.
+- Diode label collision uses the symbol graphics box and a character width of 0.6 times the font height. Colliding labels are stacked above and below the body. Net labels are stored 127000 above the wire. Wire ids are hashes of endpoints and connections, so a later edit does not renumber them.
+- Schematic editing tools: `proteus_create_sheet`, `proteus_switch_sheet`, `proteus_place_device`, `proteus_edit_component`, `proteus_draw_wire`, `proteus_place_terminal`, `proteus_place_net_label`, `proteus_add_note`, `proteus_save_project`, and `proteus_delete_component`.
+
+### Fixed
+
+Earlier GUI-click attempts on Proteus 8.16 SP3, now replaced by the file writer:
+
+- Schematic mouse clicks reuse the server `SendInput` structures. A second `INPUT` class no longer breaks `send_mouse_click`.
+- Save clicks OK on the 8.16 format prompt and does not tick Remember my decision.
+- Sheet create and switch are confirmed from the status bar `Name - Title`. The file sheet ids `CCT000` and `CCT001` are not treated as the user-facing names. Properties are applied only after New Sheet has changed the current sheet.
+- Find/Edit Component does not treat control 257 as the reference when `WM_GETTEXT` returns junk.
+- Terminals, wire labels, and notes enter the mode from Edit > Mode or the left mode toolbar.
+- Cursor coordinates are read from the bottom-right status display, including OCR text that dropped the `x:` label.
+- `proteus_create_sheet` fails if the root sheet name in `ROOT.CDB` changes. It waits until the status bar shows a different sheet before editing properties.
+- Pick Devices focuses the keyword box, replaces the text, and checks the read-back before choosing a result. OK is clicked with the mouse when the Qt dialog ignores `BM_CLICK`.
+- Component edit types into the focused field. Delete selects the centred component before sending Delete.
+- Terminals Mode is also opened by scanning the left mode toolbar until the selector lists `GROUND`.
+- Cursor OCR falls back to the full window, and the parser accepts `+100.0 y: +0.0`.
+- Sheet status parsing accepts `ROOT | \x07 Root 1`. Pick Devices ignores the window title, so `RES` is not confused with `Proteus`. The object selector skips a list that only holds the project name.
+- Schematic clicks use per-monitor DPI awareness and the canvas child rectangle. `PROTEUS_MCP_DEBUG=1` writes a screenshot and control dump to `%TEMP%\\proteus_mcp_debug` on failure.
+- Sheet status and cursor coordinates are OCR'd from the owner-drawn status panes. The device list is the ListBox inside the DEVICES or TERMINALS panel. Canvas clicks use SendInput. Debug dumps reuse the prepared Proteus window and record the child tree, click points, and DPI.
+
 ## 1.0.5
 
 ### Fixed

@@ -447,8 +447,8 @@ def _terminals(buf, labels, wire_offsets, sheet):
             continue
         slot = label["end"]
         wire = _i32(buf, slot) if _in_bounds(buf, slot, 4) else 0
-        if wire not in wire_offsets:
-            continue
+        if wire and wire not in wire_offsets:
+            wire = 0
         name = (label["text"] or "").strip()
         symbol = _symbol_before(buf, label["offset"])
         if not name:
@@ -472,19 +472,23 @@ def parse_dsn(buf):
     wires = []
     junctions = []
     terminals = []
+    labels = []
     for section in sections:
         section_wires, offsets = _wire_records(buf, section, warnings)
-        labels = _labels(buf, section)
+        section_labels = _labels(buf, section)
         wires.extend(section_wires)
-        components.extend(_components(buf, section, labels, offsets, warnings))
+        components.extend(_components(buf, section, section_labels, offsets, warnings))
         junctions.extend(_junctions(buf, section, offsets))
-        terminals.extend(_terminals(buf, labels, offsets, section["index"]))
+        terminals.extend(_terminals(buf, section_labels, offsets, section["index"]))
+        for label in section_labels:
+            labels.append({**label, "sheet": section["index"]})
     return {
         "sections": sections,
         "components": components,
         "wires": wires,
         "junctions": junctions,
         "terminals": terminals,
+        "labels": labels,
         "warnings": warnings,
     }
 
@@ -642,7 +646,7 @@ def read_project(path):
         else:
             warnings.append("PROJECT.XML is absent")
         dsn = b""
-        parsed = {"sections": [], "components": [], "wires": [], "warnings": []}
+        parsed = {"sections": [], "components": [], "wires": [], "labels": [], "warnings": []}
         if "ROOT.DSN" in entries:
             dsn = archive.read("ROOT.DSN")
             parsed = parse_dsn(dsn)
@@ -671,6 +675,9 @@ def read_project(path):
                     {"name": pin["name"], "number": pin["number"], "net_wire": pin["wire"], "implicit": pin["implicit"]}
                     for pin in component.get("pins", [])
                 ],
+                "x": component.get("x"),
+                "y": component.get("y"),
+                "rotation_deg": component.get("rotation_deg"),
             })
         return {
             "file_path": str(project.resolve()),
