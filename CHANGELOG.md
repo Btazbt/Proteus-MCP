@@ -20,6 +20,11 @@ Hardware test of the schematic tools on Proteus 8.16 SP3:
 - Find/Edit Component does not treat control 257 as the reference when `WM_GETTEXT` returns junk.
 - Terminals, wire labels, and notes enter the mode from Edit > Mode or the left mode toolbar.
 - Cursor coordinates are read from the bottom-right status display, including OCR text that dropped the `x:` label.
+- `proteus_create_sheet` fails if the root sheet name in `ROOT.CDB` changes. It waits until the status bar shows a different sheet before editing properties.
+- Pick Devices focuses the keyword box, replaces the text, and checks the read-back before choosing a result. OK is clicked with the mouse when the Qt dialog ignores `BM_CLICK`.
+- Component edit types into the focused field. Delete selects the centred component before sending Delete.
+- Terminals Mode is also opened by scanning the left mode toolbar until the selector lists `GROUND`.
+- Cursor OCR falls back to the full window, and the parser accepts `+100.0 y: +0.0`.
 
 ## 1.0.5
 

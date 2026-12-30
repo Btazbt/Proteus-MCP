@@ -67,11 +67,40 @@ def parse_cursor_coords(text):
     pair = _CURSOR_PAIR_RE.search(cleaned)
     if pair:
         return float(pair.group(1)), float(pair.group(2))
+    # OCR may drop "x:" and leave "+100.0 y: +0.0" or "100.0 y: 0.0".
+    y_match = re.search(
+        r"([+-]?\d+\.\d+)\s*y:\s*\|?\s*([+-]?\d+\.\d+)",
+        cleaned,
+        re.I,
+    )
+    if y_match:
+        return float(y_match.group(1)), float(y_match.group(2))
     if "y:" in cleaned.lower():
         loose = re.findall(r"[+-]?\d+\.\d+", cleaned)
         if len(loose) >= 2:
             return float(loose[-2]), float(loose[-1])
     return None
+
+
+def cdb_root_name(path):
+    """Root sheet name stored at the start of ROOT.CDB, or '' if it cannot be read."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            if "ROOT.CDB" not in archive.namelist():
+                return ""
+            cdb = archive.read("ROOT.CDB")
+    except (OSError, zipfile.BadZipFile):
+        return ""
+    # Header is four u32 values, then a length-prefixed sheet name.
+    if len(cdb) < 18:
+        return ""
+    length = cdb[16]
+    raw = cdb[17:17 + length]
+    if length < 1 or len(raw) != length:
+        return ""
+    if any(byte < 32 or byte > 126 for byte in raw):
+        return ""
+    return raw.decode("latin-1")
 
 
 def parse_sheet_status(text):
@@ -497,15 +526,23 @@ def tool_proteus_create_sheet(args):
         if before.get("error"):
             return _fail(before["error"])
     before_status = gui.sheet_status()
+    before_parsed = parse_sheet_status(before_status)
+    before_root = cdb_root_name(path)
     before_sheets = _sheet_names(before)
+    if not before_parsed:
+        return _fail(
+            "Could not read the current sheet from the status bar before creating a sheet.",
+            sheet_status=before_status,
+            status="sheet_not_verified",
+        )
     if not gui.invoke_menu("Design", "New Sheet") and not gui.invoke_menu("Design", "New (Root) Sheet"):
         return _fail("Design > New Sheet was not found on the menu.")
-    # Properties apply to the current sheet. Wait until Proteus has switched to the new one.
+    # Properties apply to the current sheet. Wait until the status bar shows a different sheet.
     switched = False
-    for _ in range(12):
+    for _ in range(16):
         gui.sleep(0.25)
-        now = gui.sheet_status()
-        if now and now != before_status:
+        now = parse_sheet_status(gui.sheet_status())
+        if now and now != before_parsed:
             switched = True
             break
     if not switched:
@@ -534,17 +571,18 @@ def tool_proteus_create_sheet(args):
         return saved
     names = _sheet_names(snap)
     status = gui.sheet_status()
-    menu = gui.menu_labels("Design")
+    parsed = parse_sheet_status(status)
     grew = len(names) > len(before_sheets)
-    confirmed = sheet_status_matches(status, name, title) or any(
-        title.lower() in item.lower() or name.lower() in item.lower() for item in menu
-    )
-    if not confirmed or not grew:
+    after_root = cdb_root_name(path)
+    root_unchanged = (not before_root) or (after_root == before_root)
+    named = bool(parsed) and parsed[0].lower() == name.lower() and parsed[1].lower() == title.lower()
+    if not named or not grew or not root_unchanged:
         return _fail(
-            "New sheet was not confirmed by the status bar or a new CCT sheet in the project.",
+            "New sheet was not confirmed, or the root sheet name changed.",
             sheets=names,
             sheet_status=status,
-            design_menu=menu,
+            root_name_before=before_root,
+            root_name_after=after_root,
             status="sheet_not_verified",
         )
     return _ok(
@@ -553,6 +591,7 @@ def tool_proteus_create_sheet(args):
         title=title,
         sheets=snap.get("sheets"),
         sheet_status=status,
+        root_name=after_root or before_root,
         project_path=path,
         verified_by="status_bar",
     )
@@ -620,31 +659,24 @@ def _pick_device(gui, query):
             dialog = gui.wait_dialog("Pick Devices") or gui.wait_dialog("Pick")
     if not dialog:
         return None, None, _fail("Pick Devices dialog did not appear.")
-    keyword = gui.control(dialog, class_substr="Edit")
-    if keyword:
-        gui.set_control_text(keyword, query)
-    else:
-        gui.click(*_dialog_keyword_point(gui, dialog))
-        gui.key("ctrl+a")
-        gui.type_text(query)
-    # Qt keyword fields often ignore WM_SETTEXT. Type the query if the results stay empty.
-    gui.sleep(0.3)
-    if not _picker_results(gui, dialog):
-        gui.click(*_dialog_keyword_point(gui, dialog))
-        gui.key("ctrl+a")
-        gui.type_text(query)
+    typed = gui.fill_keyword(dialog, query)
+    if (typed or "").strip().lower() != query.lower():
+        gui.close_dialog_cancel(dialog)
+        return None, None, _fail(
+            "Pick Devices keyword box did not keep the requested text.",
+            query=query,
+            seen=typed,
+        )
     gui.sleep(0.6)
-    results = _picker_results(gui, dialog)
+    results = _picker_results(gui, dialog, query)
     chosen, substitution = choose_library_hit(query, results)
     if not chosen:
         for fallback in LIBRARY_FALLBACKS.get(query.upper(), ()):
-            if keyword:
-                gui.set_control_text(keyword, fallback)
-            else:
-                gui.key("ctrl+a")
-                gui.type_text(fallback)
+            typed = gui.fill_keyword(dialog, fallback)
+            if (typed or "").strip().lower() != fallback.lower():
+                continue
             gui.sleep(0.4)
-            results = _picker_results(gui, dialog)
+            results = _picker_results(gui, dialog, fallback)
             chosen, substitution = choose_library_hit(fallback, results)
             if chosen:
                 substitution = {"requested": query, "placed": chosen, "reason": "library part missing"}
@@ -658,7 +690,10 @@ def _pick_device(gui, query):
     if gui.dialog_open(dialog):
         gui.close_dialog_ok(dialog)
     if gui.dialog_open(dialog):
-        return None, None, _fail("Pick Devices dialog stayed open.")
+        gui.key("enter")
+        gui.sleep(0.4)
+    if gui.dialog_open(dialog):
+        return None, None, _fail("Pick Devices dialog stayed open.", chosen=chosen)
     items = gui.object_selector_items()
     if items and not any(chosen.lower() in item.lower() for item in items):
         return None, None, _fail(
@@ -677,7 +712,7 @@ def _dialog_keyword_point(gui, dialog):
     return 200, 80
 
 
-def _picker_results(gui, dialog):
+def _picker_results(gui, dialog, query=""):
     items = []
     # Native list, if the dialog exposes one.
     handle = gui.control(dialog, class_substr="List")
@@ -691,7 +726,17 @@ def _picker_results(gui, dialog):
         token = line.strip()
         if token and token not in items:
             items.append(token)
-    return items
+    wanted = (query or "").strip().lower()
+    if not wanted:
+        return items
+    # Ignore dialog chrome. Keep lines that contain the keyword or a known fallback.
+    allowed = [wanted] + [item.lower() for item in LIBRARY_FALLBACKS.get(wanted.upper(), ())]
+    kept = []
+    for item in items:
+        low = item.lower()
+        if any(token in low for token in allowed):
+            kept.append(item)
+    return kept
 
 
 def _select_picker_result(gui, dialog, name):
@@ -820,20 +865,14 @@ def _open_component_dialog(gui, ref):
     gui.key("e")
     dialog = gui.wait_dialog("Find") or gui.wait_dialog("Edit Component")
     if dialog and "edit component" not in gui.dialog_title(dialog).lower():
-        field = gui.control(dialog, ctrl_id=SHEET_NAME_ID) or gui.control(dialog, class_substr="Edit")
-        if field:
-            gui.set_control_text(field, ref)
-        else:
-            gui.type_text(ref)
+        gui.fill_keyword(dialog, ref)
         gui.close_dialog_ok(dialog)
         dialog = gui.wait_dialog("Edit Component")
     if not dialog:
         if gui.invoke_menu("Edit", "Find"):
             finder = gui.wait_dialog("Find")
             if finder:
-                field = gui.control(finder, ctrl_id=SHEET_NAME_ID) or gui.control(finder, class_substr="Edit")
-                if field:
-                    gui.set_control_text(field, ref)
+                gui.fill_keyword(finder, ref)
                 gui.close_dialog_ok(finder)
                 dialog = gui.wait_dialog("Edit Component")
     if not dialog:
@@ -884,7 +923,7 @@ def tool_proteus_edit_component(args):
         if not field:
             gui.close_dialog_cancel(dialog)
             return _fail("Component reference field was not found.")
-        gui.set_control_text(field, new_ref)
+        gui.replace_field(dialog, ref, new_ref)
     if value is not None:
         current_value = None
         found = _find_component(snapshot_project(path), ref)
@@ -894,7 +933,7 @@ def tool_proteus_edit_component(args):
         if not field:
             gui.close_dialog_cancel(dialog)
             return _fail("Component value field was not found.")
-        gui.set_control_text(field, str(value))
+        gui.replace_field(dialog, current_value or "", str(value))
     if properties:
         toggle = gui.control(dialog, ctrl_id=COMP_PROPS_TOGGLE_ID)
         if toggle:
@@ -1325,6 +1364,11 @@ def tool_proteus_delete_component(args):
     if not gui.close_dialog_cancel(dialog):
         gui.key("esc")
     gui.sleep(0.3)
+    # Find centres the component. Select it, then delete.
+    gui.enter_mode("Selection")
+    rect = gui.editing_rect()
+    if rect:
+        gui.click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
     gui.key("delete")
     gui.sleep(0.3)
     snap, saved = _save_and_snapshot(gui, path)

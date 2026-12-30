@@ -106,6 +106,14 @@ class SchematicGui:
         """Click OK on the 8.16 format prompt. Never tick Remember my decision."""
         raise NotImplementedError
 
+    def fill_keyword(self, dialog, text):
+        """Focus the dialog edit, replace its text, and return the text read back."""
+        raise NotImplementedError
+
+    def replace_field(self, dialog, current, new):
+        """Replace a dialog field whose current text is `current`."""
+        raise NotImplementedError
+
     def sleep(self, seconds):
         time.sleep(seconds)
 

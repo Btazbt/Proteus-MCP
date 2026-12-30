@@ -159,7 +159,12 @@ def _cdb(state):
             part += struct.pack("<I", len(text)) + text
             chunks.append(part)
             index += 1
-    return b"".join(chunks)
+    root = "ROOT"
+    sheets = state.get("sheets") or []
+    if sheets:
+        root = sheets[0].get("name") or "ROOT"
+    header = struct.pack("<IIII", 7, 1, 1, 0) + _pstr(root)
+    return header + b"".join(chunks)
 
 
 class FakeProteus(SchematicGui):
@@ -687,6 +692,36 @@ class FakeProteus(SchematicGui):
             return True
         if "script" in low or "text" in low:
             self.pending_place = {"kind": "script" if "script" in low else "text"}
+            return True
+        return False
+
+    def fill_keyword(self, dialog, text):
+        item = self.dialogs.get(dialog)
+        if not item:
+            return ""
+        item["keyword"] = str(text)
+        if "keyword" in item["controls"]:
+            item["controls"]["keyword"]["text"] = str(text)
+        if 257 in item["controls"]:
+            item["controls"][257]["text"] = str(text)
+        return str(text)
+
+    def replace_field(self, dialog, current, new):
+        item = self.dialogs.get(dialog)
+        if not item:
+            return False
+        matched = False
+        for control in item["controls"].values():
+            if current and control.get("text") == str(current):
+                control["text"] = str(new)
+                matched = True
+        if matched:
+            return True
+        if 513 in item["controls"] and not current:
+            item["controls"][513]["text"] = str(new)
+            return True
+        if "shown_ref" in item["controls"]:
+            item["controls"]["shown_ref"]["text"] = str(new)
             return True
         return False
 

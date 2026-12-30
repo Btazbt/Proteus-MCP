@@ -335,6 +335,11 @@ class WindowsGui(SchematicGui):
             return False
         self.click_control(ok)
         time.sleep(0.35)
+        if self.dialog_open(hwnd):
+            left, top, right, bottom = _window_rect(ok)
+            from proteus_mcp import server
+            server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+            time.sleep(0.35)
         return not self.dialog_open(hwnd)
 
     def close_dialog_cancel(self, hwnd):
@@ -510,12 +515,65 @@ class WindowsGui(SchematicGui):
     def cursor_coords(self):
         if not self._hwnd():
             return None
-        text = self._ocr_rect(self._bottom_bar_rect(True), "proteus_mcp_cursor.png")
-        coords = parse_cursor_coords(text)
-        if coords:
-            return coords
-        text = self._ocr_rect(self._bottom_bar_rect(False), "proteus_mcp_cursor.png")
-        return parse_cursor_coords(text)
+        for right_only in (True, False):
+            text = self._ocr_rect(self._bottom_bar_rect(right_only), "proteus_mcp_cursor.png")
+            coords = parse_cursor_coords(text)
+            if coords:
+                return coords
+        shot = self.screenshot_ocr()
+        return parse_cursor_coords((shot or {}).get("ocr_text") or "")
+
+    def fill_keyword(self, dialog, text):
+        wanted = str(text)
+        field = self.control(dialog, class_substr="Edit")
+        if field:
+            left, top, right, bottom = _window_rect(field)
+            from proteus_mcp import server
+            server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+            time.sleep(0.15)
+            self.key("ctrl+a")
+            buf = ctypes.create_unicode_buffer(wanted)
+            user32.SendMessageW(field, WM_SETTEXT, 0, ctypes.addressof(buf))
+            time.sleep(0.1)
+            seen = _window_text(field)
+            if seen == wanted:
+                return seen
+        else:
+            rect = _window_rect(dialog)
+            from proteus_mcp import server
+            server.send_mouse_click(rect[0] + 80, rect[1] + 48)
+            time.sleep(0.15)
+            self.key("ctrl+a")
+        self.key("ctrl+a")
+        time.sleep(0.05)
+        self.type_text(wanted)
+        time.sleep(0.2)
+        if field:
+            seen = _window_text(field)
+            if seen:
+                return seen
+        shot = self.screenshot_ocr()
+        ocr = (shot or {}).get("ocr_text") or ""
+        if wanted.lower() in ocr.lower():
+            return wanted
+        return ""
+
+    def replace_field(self, dialog, current, new):
+        field = None
+        if current:
+            field = self.control(dialog, text_substr=str(current))
+        if not field:
+            field = self.control(dialog, class_substr="Edit")
+        if not field:
+            return False
+        left, top, right, bottom = _window_rect(field)
+        from proteus_mcp import server
+        server.send_mouse_click((left + right) // 2, (top + bottom) // 2)
+        time.sleep(0.12)
+        self.key("ctrl+a")
+        self.type_text(str(new))
+        time.sleep(0.15)
+        return True
 
     def _mode_toolbar(self):
         hwnd = self._hwnd()
@@ -567,23 +625,66 @@ class WindowsGui(SchematicGui):
             if key in low:
                 index = value
                 break
-        bar = self._mode_toolbar()
-        if bar is None or index is None:
+        if self._click_mode_icon(index):
+            if "terminal" not in low:
+                return True
+            if self._selector_has_terminal():
+                return True
+        if "terminal" in low:
+            return self._scan_for_terminals()
+        return False
+
+    def _selector_has_terminal(self):
+        return any(
+            item.upper() in ("GROUND", "POWER", "INPUT", "OUTPUT", "DEFAULT")
+            for item in self.object_selector_items()
+        )
+
+    def _click_mode_icon(self, index):
+        if index is None:
             return False
-        left, top, right, bottom = bar["rect"]
+        bar = self._mode_toolbar()
+        hwnd = self._hwnd()
+        if bar:
+            left, top, right, bottom = bar["rect"]
+        elif hwnd:
+            left, top, right, bottom = _window_rect(hwnd)
+            left, right = left + 4, left + 36
+            top = top + 110
+            bottom = top + 420
+        else:
+            return False
         x = (left + right) // 2
-        y = top + 12 + index * 22
+        y = top + 12 + int(index) * 22
         if y >= bottom - 4:
-            y = bottom - 10
+            y = min(bottom - 8, top + 12 + int(index) * 22)
         from proteus_mcp import server
         server.send_mouse_click(x, y)
         time.sleep(0.35)
-        if "terminal" in low:
-            return any(
-                item.upper() in ("GROUND", "POWER", "INPUT", "OUTPUT", "DEFAULT")
-                for item in self.object_selector_items()
-            )
         return True
+
+    def _scan_for_terminals(self):
+        hwnd = self._hwnd()
+        if not hwnd:
+            return False
+        bar = self._mode_toolbar()
+        if bar:
+            left, top, right, bottom = bar["rect"]
+        else:
+            left, top, right, _bottom = _window_rect(hwnd)
+            right = left + 36
+            top = top + 110
+            bottom = top + 420
+        x = (left + right) // 2
+        from proteus_mcp import server
+        y = top + 10
+        while y < bottom - 6:
+            server.send_mouse_click(x, y)
+            time.sleep(0.2)
+            if self._selector_has_terminal():
+                return True
+            y += 18
+        return False
 
     def dismiss_save_prompt(self):
         dialog = self.find_dialog("Proteus 8 Professional")

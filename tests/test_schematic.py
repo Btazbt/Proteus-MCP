@@ -7,6 +7,7 @@ import unittest
 from proteus_mcp.gui import set_gui
 from proteus_mcp.project_read import parse_dsn, read_project
 from proteus_mcp.schematic import (
+    cdb_root_name,
     choose_library_hit,
     parse_cursor_coords,
     parse_sheet_status,
@@ -79,6 +80,8 @@ class SchematicToolTests(unittest.TestCase):
         self.assertIsNone(sub)
         self.assertEqual(parse_cursor_coords("x: +1000.0 y: -2000.0"), (1000.0, -2000.0))
         self.assertEqual(parse_cursor_coords("+800.0 y: +700.0"), (800.0, 700.0))
+        self.assertEqual(parse_cursor_coords("+100.0 y: +0.0"), (100.0, 0.0))
+        self.assertEqual(parse_cursor_coords("x: +100.0 y: +0.0"), (100.0, 0.0))
         self.assertEqual(parse_cursor_coords("x: +800.0 +700.0"), (800.0, 700.0))
         self.assertEqual(parse_sheet_status("No Messages ROOT - Root sheet 1"), ("ROOT", "Root sheet 1"))
         self.assertTrue(sheet_status_matches("Power - Power stage", "Power", "Power stage"))
@@ -106,12 +109,30 @@ class SchematicToolTests(unittest.TestCase):
         snap = snapshot_project(self.path)
         names = [sheet["name"] for sheet in snap["sheets"]]
         self.assertIn("Power", names)
+        self.assertEqual(cdb_root_name(self.path), "Root")
         switched = tool_proteus_switch_sheet(self._args(name="Root"))
         self.assertTrue(switched.get("verified"), switched)
         self.assertIn("Root", switched["sheet_status"])
         missing = tool_proteus_switch_sheet(self._args(name="NoSuchSheet"))
         self.assertIn("error", missing)
         self.assertFalse(missing.get("verified"))
+
+    def test_create_sheet_fails_if_root_name_changes(self):
+        original = self.gui.close_dialog_ok
+
+        def rename_root(hwnd):
+            title = self.gui.dialog_title(hwnd).lower()
+            ok = original(hwnd)
+            if "sheet properties" in title:
+                self.gui.state["sheets"][0]["name"] = "Power"
+                self.gui._save()
+            return ok
+
+        self.gui.close_dialog_ok = rename_root
+        result = tool_proteus_create_sheet(self._args(name="Power", title="Power stage"))
+        self.assertIn("error", result)
+        self.assertFalse(result.get("verified"))
+        self.assertEqual(result.get("root_name_after"), "Power")
 
     def test_create_sheet_fails_when_dialog_missing(self):
         original = self.gui.invoke_menu
