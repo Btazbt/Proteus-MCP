@@ -43,40 +43,9 @@ VK_TAB = 0x09
 VK_ADD = 0x6B
 VK_SUBTRACT = 0x6D
 
-ULONG_PTR = ctypes.c_size_t
+# SendInput must use proteus_mcp.server.INPUT. A second Structure class on the
+# shared windll user32 object makes server.send_mouse_click raise TypeError.
 
-
-class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [
-        ("wVk", wintypes.WORD), ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD), ("time", wintypes.DWORD),
-        ("dwExtraInfo", ULONG_PTR),
-    ]
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
-        ("dx", wintypes.LONG), ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD), ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD), ("dwExtraInfo", ULONG_PTR),
-    ]
-
-
-class HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [("uMsg", wintypes.DWORD), ("wParamL", wintypes.WORD), ("wParamH", wintypes.WORD)]
-
-
-class _INPUTUNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
-
-
-class INPUT(ctypes.Structure):
-    _anonymous_ = ("u",)
-    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
-
-
-user32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
-user32.SendInput.restype = wintypes.UINT
 user32.GetMenu.argtypes = [wintypes.HWND]
 user32.GetMenu.restype = wintypes.HMENU
 user32.GetSubMenu.argtypes = [wintypes.HMENU, ctypes.c_int]
@@ -200,21 +169,23 @@ def _window_rect(hwnd):
 
 
 def _send_vk(vk, keyup=False):
-    inp = INPUT()
-    inp.type = INPUT_KEYBOARD
+    from proteus_mcp import server
+    inp = server.INPUT()
+    inp.type = server.INPUT_KEYBOARD
     flags = KEYEVENTF_KEYUP if keyup else 0
-    inp.ki = KEYBDINPUT(vk, user32.MapVirtualKeyW(vk, 0), flags, 0, 0)
-    arr = (INPUT * 1)(inp)
-    user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+    inp.ki = server.KEYBDINPUT(vk, user32.MapVirtualKeyW(vk, 0), flags, 0, 0)
+    arr = (server.INPUT * 1)(inp)
+    server.user32.SendInput(1, arr, ctypes.sizeof(server.INPUT))
 
 
 def _send_unicode(ch):
+    from proteus_mcp import server
     for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
-        inp = INPUT()
-        inp.type = INPUT_KEYBOARD
-        inp.ki = KEYBDINPUT(0, ord(ch), flags, 0, 0)
-        arr = (INPUT * 1)(inp)
-        user32.SendInput(1, arr, ctypes.sizeof(INPUT))
+        inp = server.INPUT()
+        inp.type = server.INPUT_KEYBOARD
+        inp.ki = server.KEYBDINPUT(0, ord(ch), flags, 0, 0)
+        arr = (server.INPUT * 1)(inp)
+        server.user32.SendInput(1, arr, ctypes.sizeof(server.INPUT))
         time.sleep(0.01)
 
 
@@ -495,17 +466,140 @@ class WindowsGui(SchematicGui):
         # Leave the mode toolbar, object selector, and status bar out of the sheet.
         return left + 220, top + 140, right - 40, bottom - 50
 
-    def cursor_coords(self):
+    def window_rect(self, hwnd):
+        if not hwnd:
+            return None
+        return _window_rect(hwnd)
+
+    def dialog_texts(self, hwnd):
+        texts = []
+        title = _window_text(hwnd)
+        if title:
+            texts.append(title)
+        for child in self._children(hwnd):
+            text = (child.get("text") or "").strip()
+            if text:
+                texts.append(text)
+            live = _window_text(child["hwnd"]).strip()
+            if live and live not in texts:
+                texts.append(live)
+        return texts
+
+    def _bottom_bar_rect(self, right_only=False):
+        hwnd = self._hwnd()
+        left, top, right, bottom = _window_rect(hwnd)
+        bar_top = bottom - 32
+        bar_bottom = bottom - 2
+        if right_only:
+            return max(left, right - 320), bar_top, right - 4, bar_bottom
+        return left + 80, bar_top, right - 4, bar_bottom
+
+    def _ocr_rect(self, rect, name):
         from proteus_mcp import server
+        out = os.path.join(os.environ.get("TEMP", "."), name)
+        code, text, _err = server._run_ocr_script(*rect, out, preprocess=True)
+        if code != 0:
+            return ""
+        return text or ""
+
+    def sheet_status(self):
+        if not self._hwnd():
+            return ""
+        return self._ocr_rect(self._bottom_bar_rect(False), "proteus_mcp_sheet.png")
+
+    def cursor_coords(self):
+        if not self._hwnd():
+            return None
+        text = self._ocr_rect(self._bottom_bar_rect(True), "proteus_mcp_cursor.png")
+        coords = parse_cursor_coords(text)
+        if coords:
+            return coords
+        text = self._ocr_rect(self._bottom_bar_rect(False), "proteus_mcp_cursor.png")
+        return parse_cursor_coords(text)
+
+    def _mode_toolbar(self):
         hwnd = self._hwnd()
         if not hwnd:
             return None
-        left, top, right, bottom = server._status_bar_rect(hwnd)
-        out = os.path.join(os.environ.get("TEMP", "."), "proteus_mcp_cursor.png")
-        code, text, _err = server._run_ocr_script(left, top, right, bottom, out, preprocess=True)
-        if code != 0:
-            text = server.ocr_status_bar(hwnd) or ""
-        return parse_cursor_coords(text)
+        bars = []
+        for child in self._children(hwnd):
+            if child.get("class") != "ToolbarWindow32":
+                continue
+            left, top, right, bottom = child["rect"]
+            if right - left <= 48 and bottom - top >= 120 and left <= _window_rect(hwnd)[0] + 40:
+                bars.append(child)
+        if not bars:
+            return None
+        bars.sort(key=lambda item: item["rect"][0])
+        return bars[0]
+
+    def enter_mode(self, name):
+        wanted = (name or "").strip()
+        if not wanted:
+            return False
+        labels = (
+            wanted,
+            wanted + " Mode",
+            wanted.replace("Terminals", "Terminals Mode"),
+        )
+        for label in labels:
+            if self.invoke_menu("Edit", "Mode", label) or self.invoke_menu("Mode", label):
+                time.sleep(0.3)
+                if "terminal" not in wanted.lower() or any(
+                    item.upper() in ("GROUND", "POWER", "INPUT", "OUTPUT", "DEFAULT")
+                    for item in self.object_selector_items()
+                ):
+                    return True
+        order = {
+            "selection": 0,
+            "component": 1,
+            "junction": 2,
+            "wire label": 3,
+            "text script": 4,
+            "buses": 5,
+            "subcircuit": 6,
+            "terminals": 7,
+            "terminal": 7,
+        }
+        index = None
+        low = wanted.lower()
+        for key, value in order.items():
+            if key in low:
+                index = value
+                break
+        bar = self._mode_toolbar()
+        if bar is None or index is None:
+            return False
+        left, top, right, bottom = bar["rect"]
+        x = (left + right) // 2
+        y = top + 12 + index * 22
+        if y >= bottom - 4:
+            y = bottom - 10
+        from proteus_mcp import server
+        server.send_mouse_click(x, y)
+        time.sleep(0.35)
+        if "terminal" in low:
+            return any(
+                item.upper() in ("GROUND", "POWER", "INPUT", "OUTPUT", "DEFAULT")
+                for item in self.object_selector_items()
+            )
+        return True
+
+    def dismiss_save_prompt(self):
+        dialog = self.find_dialog("Proteus 8 Professional")
+        if not dialog:
+            return False
+        body = " ".join(self.dialog_texts(dialog)).lower()
+        if "8.16" not in body and "older versions" not in body and "saved as" not in body:
+            return False
+        ok = self.control(dialog, class_substr="Button", text_substr="ok")
+        if not ok:
+            ok = self.control(dialog, ctrl_id=1, class_substr="Button")
+        if not ok:
+            return False
+        self.click_control(ok)
+        time.sleep(0.4)
+        return not self.dialog_open(dialog)
 
     def screenshot_ocr(self, output_path=None):
         from proteus_mcp import server

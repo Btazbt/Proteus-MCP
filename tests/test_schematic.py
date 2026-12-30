@@ -9,6 +9,8 @@ from proteus_mcp.project_read import parse_dsn, read_project
 from proteus_mcp.schematic import (
     choose_library_hit,
     parse_cursor_coords,
+    parse_sheet_status,
+    sheet_status_matches,
     snapshot_project,
     terminal_placement,
     tool_proteus_add_note,
@@ -76,6 +78,11 @@ class SchematicToolTests(unittest.TestCase):
         self.assertEqual(kind, "GROUND")
         self.assertIsNone(sub)
         self.assertEqual(parse_cursor_coords("x: +1000.0 y: -2000.0"), (1000.0, -2000.0))
+        self.assertEqual(parse_cursor_coords("+800.0 y: +700.0"), (800.0, 700.0))
+        self.assertEqual(parse_cursor_coords("x: +800.0 +700.0"), (800.0, 700.0))
+        self.assertEqual(parse_sheet_status("No Messages ROOT - Root sheet 1"), ("ROOT", "Root sheet 1"))
+        self.assertTrue(sheet_status_matches("Power - Power stage", "Power", "Power stage"))
+        self.assertFalse(sheet_status_matches("ROOT - Root sheet 1", "Power"))
 
     def test_tools_are_registered(self):
         for name in (
@@ -101,7 +108,7 @@ class SchematicToolTests(unittest.TestCase):
         self.assertIn("Power", names)
         switched = tool_proteus_switch_sheet(self._args(name="Root"))
         self.assertTrue(switched.get("verified"), switched)
-        self.assertIn("Root", switched["window_title"])
+        self.assertIn("Root", switched["sheet_status"])
         missing = tool_proteus_switch_sheet(self._args(name="NoSuchSheet"))
         self.assertIn("error", missing)
         self.assertFalse(missing.get("verified"))
@@ -191,6 +198,28 @@ class SchematicToolTests(unittest.TestCase):
         saved = tool_proteus_save_project(self._args())
         self.assertTrue(saved.get("verified"), saved)
         self.assertEqual(saved["status"], "saved")
+
+    def test_save_accepts_the_816_format_prompt(self):
+        self.gui.format_prompt = True
+        saved = tool_proteus_save_project(self._args())
+        self.assertTrue(saved.get("verified"), saved)
+        self.assertEqual(saved["status"], "saved")
+        self.assertFalse(self.gui.leftover_dialogs())
+
+    def test_edit_ignores_junk_from_control_257(self):
+        placed = tool_proteus_place_device(self._args(device="RES", x=100000, y=0))
+        self.assertTrue(placed.get("verified"), placed)
+        self.gui.junk_ref_field = True
+        edited = tool_proteus_edit_component(self._args(ref=placed["ref"], value="2k2"))
+        self.assertTrue(edited.get("verified"), edited)
+        self.assertEqual(edited["value"], "2k2")
+
+    def test_win32_gui_does_not_replace_sendinput_types(self):
+        with open("proteus_mcp/win32_gui.py", encoding="utf-8") as handle:
+            source = handle.read()
+        self.assertNotIn("SendInput.argtypes", source)
+        self.assertNotIn("class INPUT", source)
+        self.assertIn("server.INPUT", source)
 
     def test_save_fails_when_dialog_remains(self):
         self.gui.stuck_dialog = True

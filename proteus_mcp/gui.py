@@ -90,6 +90,22 @@ class SchematicGui:
     def leftover_dialogs(self):
         raise NotImplementedError
 
+    def dialog_texts(self, hwnd):
+        raise NotImplementedError
+
+    def window_rect(self, hwnd):
+        raise NotImplementedError
+
+    def sheet_status(self):
+        raise NotImplementedError
+
+    def enter_mode(self, name):
+        raise NotImplementedError
+
+    def dismiss_save_prompt(self):
+        """Click OK on the 8.16 format prompt. Never tick Remember my decision."""
+        raise NotImplementedError
+
     def sleep(self, seconds):
         time.sleep(seconds)
 

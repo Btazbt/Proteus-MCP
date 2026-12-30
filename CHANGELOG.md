@@ -10,6 +10,17 @@
 - GUI access sits behind `proteus_mcp.gui.SchematicGui`. Unit tests inject a mock Proteus window. The live backend is `proteus_mcp.win32_gui`.
 - README lists an 11-step schematic hardware checklist for the Windows PC.
 
+### Fixed
+
+Hardware test of the schematic tools on Proteus 8.16 SP3:
+
+- Schematic mouse clicks reuse the server `SendInput` structures. A second `INPUT` class no longer breaks `send_mouse_click`.
+- Save clicks OK on the 8.16 format prompt and does not tick Remember my decision.
+- Sheet create and switch are confirmed from the status bar `Name - Title`. The file sheet ids `CCT000` and `CCT001` are not treated as the user-facing names. Properties are applied only after New Sheet has changed the current sheet.
+- Find/Edit Component does not treat control 257 as the reference when `WM_GETTEXT` returns junk.
+- Terminals, wire labels, and notes enter the mode from Edit > Mode or the left mode toolbar.
+- Cursor coordinates are read from the bottom-right status display, including OCR text that dropped the `x:` label.
+
 ## 1.0.5
 
 ### Fixed

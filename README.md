@@ -173,9 +173,9 @@ Schematic coordinates are the same 10 nm units stored in the `.pdsprj` file (`0.
 
 Run these on the Windows PC with Proteus 8.16 SP3, Schematic Capture in front, and the simulation stopped. Use a scratch copy of a project. After each step, the tool result must say `verified: true`. A result without that flag is a failure even if the schematic looks right.
 
-1. `proteus_launch` the scratch project, then `proteus_save_project` with that `project_path`. The file re-reads and `status` is `saved`.
-2. `proteus_create_sheet` with `name` `Power` and `title` `Power stage`. Design > Edit Sheet Properties shows those fields, and `proteus_read_project` lists the new sheet.
-3. `proteus_switch_sheet` to `Root`, then back to `Power`. The window title or Design menu matches the requested sheet.
+1. `proteus_launch` the scratch project, then `proteus_save_project` with that `project_path`. If Proteus asks to save in 8.16 format, the tool clicks OK and leaves Remember my decision unticked. The file re-reads and `status` is `saved`.
+2. `proteus_create_sheet` with `name` `Power` and `title` `Power stage`. The status bar reads `Power - Power stage`. The root sheet keeps its previous name. `proteus_read_project` may list the new sheet as `CCT001`.
+3. `proteus_switch_sheet` to `ROOT`, then back to `Power`. The status bar shows that sheet as `Name - Title`. The window title does not include the sheet.
 4. `proteus_place_device` `RES` at a clear coordinate with `rotation` `90`. Re-read shows a new resistor at that rotation.
 5. `proteus_place_device` `BAT85`. If that part is missing, the result names the substitute library part and the placed device matches the substitute.
 6. `proteus_edit_component` changes that resistor's reference and value. Re-read matches, and the old reference is gone.

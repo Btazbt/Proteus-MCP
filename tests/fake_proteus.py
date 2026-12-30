@@ -201,6 +201,8 @@ class FakeProteus(SchematicGui):
         self.picker_results = None
         self.sim = "stopped"
         self.ocr_extra = ""
+        self.format_prompt = False
+        self.junk_ref_field = False
         self.scale = 0.001  # screen px per schematic unit
         self.origin = (400, 400)
         write_project(self.path, self.state)
@@ -246,8 +248,14 @@ class FakeProteus(SchematicGui):
                     self.state["current"] = index
                     return True
         if joined == "file > save":
+            if self.format_prompt:
+                self._open("Proteus 8 Professional", {1: "OK", "body": "File will be saved in version 8.16 format"})
+                self.format_prompt = False
+                return True
             self._save()
             return True
+        if joined.startswith("edit > mode"):
+            return self.enter_mode(labels[-1])
         if joined.startswith("library > pick"):
             self._open_picker()
             return True
@@ -350,12 +358,22 @@ class FakeProteus(SchematicGui):
 
     def control_text(self, hwnd):
         control = self._ctrl(hwnd)
-        return "" if not control else control.get("text") or ""
+        if not control:
+            return ""
+        if self.junk_ref_field and isinstance(hwnd, tuple) and hwnd[1] == 257:
+            title = (self.dialogs.get(hwnd[0]) or {}).get("title") or ""
+            if "edit component" in title.lower():
+                return "\u0087=,U,NS,0,50,-"
+        return control.get("text") or ""
 
     def set_control_text(self, hwnd, text):
         control = self._ctrl(hwnd)
         if control is not None:
             control["text"] = str(text)
+        if isinstance(hwnd, tuple) and hwnd[1] == 257:
+            dialog = self.dialogs.get(hwnd[0])
+            if dialog and "shown_ref" in dialog["controls"]:
+                dialog["controls"]["shown_ref"]["text"] = str(text)
         dialog = self.dialogs.get(hwnd[0]) if isinstance(hwnd, tuple) else None
         if dialog and "pick" in dialog["title"].lower():
             dialog["keyword"] = str(text)
@@ -397,11 +415,16 @@ class FakeProteus(SchematicGui):
                     513: component.get("value") or "",
                     2560: "props",
                     "props": component.get("props") or "",
+                    "shown_ref": component["ref"],
                     1: "OK",
                 })
             return True
+        elif "proteus 8 professional" in title:
+            dialog["open"] = False
+            self._save()
+            return True
         elif "edit component" in title:
-            ref_now = (dialog["controls"].get(257) or {}).get("text")
+            ref_now = (dialog["controls"].get("shown_ref") or {}).get("text") or (dialog["controls"].get(257) or {}).get("text")
             value_now = (dialog["controls"].get(513) or {}).get("text")
             props_now = (dialog["controls"].get("props") or {}).get("text")
             target = self._editing_ref or ref_now
@@ -635,6 +658,45 @@ class FakeProteus(SchematicGui):
 
     def leftover_dialogs(self):
         return [dialog["title"] for dialog in self.dialogs.values() if dialog["open"]]
+
+    def dialog_texts(self, hwnd):
+        dialog = self.dialogs.get(hwnd) or {}
+        texts = [dialog.get("title") or ""]
+        for control in (dialog.get("controls") or {}).values():
+            text = control.get("text") or ""
+            if self.junk_ref_field and control.get("id") == 257 and "edit component" in (dialog.get("title") or "").lower():
+                text = "\u0087=,U,NS,0,50,-"
+            if text:
+                texts.append(text)
+        return texts
+
+    def window_rect(self, hwnd):
+        return (40, 40, 900, 700)
+
+    def sheet_status(self):
+        sheet = self._sheet()
+        return f"{sheet['name']} - {sheet['title']}"
+
+    def enter_mode(self, name):
+        low = (name or "").lower()
+        if "terminal" in low:
+            self.selector = list(self.mode_items)
+            return True
+        if "wire label" in low:
+            self.pending_place = {"kind": "label"}
+            return True
+        if "script" in low or "text" in low:
+            self.pending_place = {"kind": "script" if "script" in low else "text"}
+            return True
+        return False
+
+    def dismiss_save_prompt(self):
+        dialog = self.find_dialog("Proteus 8 Professional")
+        if not dialog:
+            return False
+        self.dialogs[dialog]["open"] = False
+        self._save()
+        return True
 
     def _results(self):
         if self.picker_results is not None:

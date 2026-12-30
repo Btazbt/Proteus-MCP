@@ -46,19 +46,69 @@ _CURSOR_RE = re.compile(
     r"x:\s*\|?\s*([+-]?\d+(?:\.\d+)?).*?y:\s*\|?\s*([+-]?\d+(?:\.\d+)?)",
     re.I | re.S,
 )
+# OCR often drops the "x:" label and leaves the signed pair, e.g. "+800.0 y: +700.0".
+_CURSOR_PAIR_RE = re.compile(
+    r"([+-]\d+\.\d+)\s*(?:y:\s*\|?\s*)?([+-]\d+\.\d+)",
+    re.I,
+)
+_SHEET_STATUS_RE = re.compile(
+    r"([A-Za-z0-9_][A-Za-z0-9_ .+-]{0,60})\s+-\s+([^\r\n|]{1,80})"
+)
 
 
 def parse_cursor_coords(text):
     """Read Proteus status-bar cursor x/y. Values are schematic units as displayed."""
     if not text:
         return None
-    match = _CURSOR_RE.search(text.replace(",", ""))
-    if not match:
-        loose = re.findall(r"[+-]?\d+(?:\.\d+)?", text)
-        if "x:" in text.lower() and len(loose) >= 2:
+    cleaned = text.replace(",", "")
+    match = _CURSOR_RE.search(cleaned)
+    if match:
+        return float(match.group(1)), float(match.group(2))
+    pair = _CURSOR_PAIR_RE.search(cleaned)
+    if pair:
+        return float(pair.group(1)), float(pair.group(2))
+    if "y:" in cleaned.lower():
+        loose = re.findall(r"[+-]?\d+\.\d+", cleaned)
+        if len(loose) >= 2:
             return float(loose[-2]), float(loose[-1])
+    return None
+
+
+def parse_sheet_status(text):
+    """Return (name, title) from a status bar such as 'Power - Power stage'."""
+    if not text:
         return None
-    return float(match.group(1)), float(match.group(2))
+    # Prefer the last "Name - Title" pair; the message counter sits to the left.
+    matches = list(_SHEET_STATUS_RE.finditer(text.replace("|", " ")))
+    if not matches:
+        return None
+    name = matches[-1].group(1).strip().split()[-1]
+    title = matches[-1].group(2).strip()
+    title = re.split(r"\s{2,}|\bx:", title, maxsplit=1, flags=re.I)[0].strip()
+    if not name or not title:
+        return None
+    return name, title
+
+
+def sheet_status_matches(text, name, title=None):
+    """True when the status bar shows the requested sheet name or title."""
+    parsed = parse_sheet_status(text)
+    wanted = [(name or "").strip().lower()]
+    if title:
+        wanted.append(title.strip().lower())
+    wanted = [item for item in wanted if item]
+    if parsed:
+        shown = {parsed[0].lower(), parsed[1].lower()}
+        if any(item in shown or any(item in value or value in item for value in shown) for item in wanted):
+            return True
+    blob = (text or "").lower()
+    return any(item in blob for item in wanted)
+
+
+def _plausible_field(text):
+    if not text or len(text) > 80:
+        return False
+    return all(32 <= ord(ch) < 127 for ch in text)
 
 
 def remember_project(path):
@@ -359,6 +409,8 @@ def _save(gui, path, require_change=True):
     if not invoked:
         gui.key("ctrl+s")
     gui.sleep(0.8)
+    gui.dismiss_save_prompt()
+    gui.sleep(0.4)
     leftover = gui.leftover_dialogs()
     if leftover:
         return _fail("A dialog stayed open after Save.", dialogs=leftover, status="save_blocked")
@@ -444,12 +496,30 @@ def tool_proteus_create_sheet(args):
         before = snapshot_project(path)
         if before.get("error"):
             return _fail(before["error"])
+    before_status = gui.sheet_status()
+    before_sheets = _sheet_names(before)
     if not gui.invoke_menu("Design", "New Sheet") and not gui.invoke_menu("Design", "New (Root) Sheet"):
         return _fail("Design > New Sheet was not found on the menu.")
-    gui.sleep(0.5)
-    dialog, derr = _open_sheet_properties(gui)
-    if derr:
-        return derr
+    # Properties apply to the current sheet. Wait until Proteus has switched to the new one.
+    switched = False
+    for _ in range(12):
+        gui.sleep(0.25)
+        now = gui.sheet_status()
+        if now and now != before_status:
+            switched = True
+            break
+    if not switched:
+        return _fail(
+            "New Sheet did not change the current sheet, so properties were not applied.",
+            status_before=before_status,
+            sheet_status=gui.sheet_status(),
+            status="sheet_not_verified",
+        )
+    dialog = gui.find_dialog("Sheet Properties") or gui.find_dialog("Edit Sheet")
+    if not dialog:
+        dialog, derr = _open_sheet_properties(gui)
+        if derr:
+            return derr
     field_err = _set_sheet_fields(gui, dialog, name, title)
     if field_err:
         gui.close_dialog_cancel(dialog)
@@ -463,16 +533,17 @@ def tool_proteus_create_sheet(args):
     if saved.get("error"):
         return saved
     names = _sheet_names(snap)
-    title_now = gui.window_title()
+    status = gui.sheet_status()
     menu = gui.menu_labels("Design")
-    named = any(name.lower() == item.lower() or name.lower() in item.lower() for item in names)
-    titled = title.lower() in (title_now or "").lower() or any(title.lower() in item.lower() for item in menu)
-    grew = len(names) > len(_sheet_names(before))
-    if not named and not (grew and titled):
+    grew = len(names) > len(before_sheets)
+    confirmed = sheet_status_matches(status, name, title) or any(
+        title.lower() in item.lower() or name.lower() in item.lower() for item in menu
+    )
+    if not confirmed or not grew:
         return _fail(
-            "New sheet was not confirmed by re-reading the project or the Design menu.",
+            "New sheet was not confirmed by the status bar or a new CCT sheet in the project.",
             sheets=names,
-            window_title=title_now,
+            sheet_status=status,
             design_menu=menu,
             status="sheet_not_verified",
         )
@@ -481,9 +552,9 @@ def tool_proteus_create_sheet(args):
         name=name,
         title=title,
         sheets=snap.get("sheets"),
-        window_title=title_now,
+        sheet_status=status,
         project_path=path,
-        verified_by="save_and_reread" if named else "window_or_menu",
+        verified_by="status_bar",
     )
 
 
@@ -515,32 +586,29 @@ def tool_proteus_switch_sheet(args):
                 break
         if match and gui.invoke_menu("Design", match):
             switched = True
+    if not switched:
+        # Design menu lists sheet titles, which may differ from the sheet name.
+        for label in gui.menu_labels("Design"):
+            plain = re.sub(r"^\d+\.\s*", "", label).strip()
+            if name.lower() in plain.lower() and gui.invoke_menu("Design", label):
+                switched = True
+                break
     gui.sleep(0.4)
-    title = gui.window_title()
+    status = gui.sheet_status()
     menu = gui.menu_labels("Design")
-    checked = [item for item in menu if name.lower() in item.lower()]
-    path = (args.get("project_path") or _LAST_PROJECT)
-    sheets = []
-    if path and os.path.isfile(path):
-        snap = snapshot_project(path)
-        if not snap.get("error"):
-            sheets = _sheet_names(snap)
-    visible = name.lower() in (title or "").lower() or bool(checked)
-    known = (not sheets) or any(name.lower() == item.lower() or name.lower() in item.lower() for item in sheets)
-    if not visible or not known:
+    if not sheet_status_matches(status, name):
         return _fail(
-            "Sheet switch was not confirmed by the window title or Design menu.",
-            window_title=title,
+            "Sheet switch was not confirmed by the status bar.",
+            sheet_status=status,
             design_menu=menu,
-            sheets=sheets,
             status="sheet_switch_not_verified",
         )
     return _ok(
         "sheet_switched",
         name=name,
-        window_title=title,
+        sheet_status=status,
         design_menu=menu,
-        verified_by="window_or_menu",
+        verified_by="status_bar",
     )
 
 
@@ -556,6 +624,12 @@ def _pick_device(gui, query):
     if keyword:
         gui.set_control_text(keyword, query)
     else:
+        gui.click(*_dialog_keyword_point(gui, dialog))
+        gui.key("ctrl+a")
+        gui.type_text(query)
+    # Qt keyword fields often ignore WM_SETTEXT. Type the query if the results stay empty.
+    gui.sleep(0.3)
+    if not _picker_results(gui, dialog):
         gui.click(*_dialog_keyword_point(gui, dialog))
         gui.key("ctrl+a")
         gui.type_text(query)
@@ -596,11 +670,11 @@ def _pick_device(gui, query):
 
 
 def _dialog_keyword_point(gui, dialog):
-    # Fallback click near the top of the Qt picker when no Win32 Edit is exposed.
-    rect = gui.editing_rect()
+    # Pick Devices is a Qt window. The Keywords field sits at its top left.
+    rect = gui.window_rect(dialog)
     if rect:
-        return rect[0] + 40, rect[1] + 20
-    return 200, 200
+        return rect[0] + 80, rect[1] + 48
+    return 200, 80
 
 
 def _picker_results(gui, dialog):
@@ -626,9 +700,9 @@ def _select_picker_result(gui, dialog, name):
         gui.click_control(handle)
     gui.type_text("")  # no-op keep focus
     # Double-click is the documented way to import a Pick Devices result.
-    rect = gui.editing_rect()
+    rect = gui.window_rect(dialog)
     if rect:
-        gui.click(rect[0] + 80, rect[1] + 80, double=True)
+        gui.click(rect[0] + 280, rect[1] + 160, double=True)
     gui.sleep(0.3)
     return True
 
@@ -764,12 +838,26 @@ def _open_component_dialog(gui, ref):
                 dialog = gui.wait_dialog("Edit Component")
     if not dialog:
         return None, _fail(f"Edit Component dialog did not open for {ref}.")
-    current = gui.control(dialog, ctrl_id=COMP_REF_ID)
-    if current and gui.control_text(current) and gui.control_text(current) != ref:
-        seen = gui.control_text(current)
+    texts = [text for text in gui.dialog_texts(dialog) if _plausible_field(text)]
+    if any(text == ref for text in texts):
+        return dialog, None
+    # Control 257 is not always the reference, and WM_GETTEXT can return junk.
+    # Accept the dialog when Find was asked for this ref and no other plausible ref is shown.
+    others = [text for text in texts if re.fullmatch(r"[A-Za-z]+[0-9]+[A-Za-z]?", text)]
+    if others and ref not in others:
         gui.close_dialog_cancel(dialog)
-        return None, _fail("Find opened a different component.", requested=ref, seen=seen)
+        return None, _fail("Find opened a different component.", requested=ref, seen=others[0])
     return dialog, None
+
+
+def _component_field(gui, dialog, current, fallback_id):
+    if current:
+        for text in gui.dialog_texts(dialog):
+            if text == current:
+                handle = gui.control(dialog, text_substr=current)
+                if handle:
+                    return handle
+    return gui.control(dialog, ctrl_id=fallback_id) or gui.control(dialog, class_substr="Edit")
 
 
 def tool_proteus_edit_component(args):
@@ -792,16 +880,17 @@ def tool_proteus_edit_component(args):
     if derr:
         return derr
     if new_ref:
-        field = gui.control(dialog, ctrl_id=COMP_REF_ID)
+        field = _component_field(gui, dialog, ref, COMP_REF_ID)
         if not field:
             gui.close_dialog_cancel(dialog)
-            return _fail("Component reference field (control 257) was not found.")
+            return _fail("Component reference field was not found.")
         gui.set_control_text(field, new_ref)
-        if gui.control_text(field) != new_ref:
-            gui.close_dialog_cancel(dialog)
-            return _fail("Reference field did not keep the new value.", seen=gui.control_text(field))
     if value is not None:
-        field = gui.control(dialog, ctrl_id=COMP_VALUE_ID) or gui.control(dialog, class_substr="Edit")
+        current_value = None
+        found = _find_component(snapshot_project(path), ref)
+        if found:
+            current_value = found.get("value")
+        field = _component_field(gui, dialog, current_value, COMP_VALUE_ID)
         if not field:
             gui.close_dialog_cancel(dialog)
             return _fail("Component value field was not found.")
@@ -1001,8 +1090,8 @@ def tool_proteus_place_terminal(args):
     _target, prep = _prepare(gui)
     if prep:
         return prep
-    if not gui.invoke_menu("Place", "Terminal") and not gui.invoke_menu("Mode", "Terminal"):
-        gui.key("esc")
+    if not gui.enter_mode("Terminals"):
+        return _fail("Terminals Mode did not open.", selector=gui.object_selector_items())
     if not _select_mode_object(gui, mapped):
         # Terminal names in the selector are GROUND, POWER, INPUT, OUTPUT.
         if not gui.select_object(mapped.title()):
@@ -1081,7 +1170,7 @@ def tool_proteus_place_net_label(args):
     _target, prep = _prepare(gui)
     if prep:
         return prep
-    gui.invoke_menu("Place", "Wire Label")
+    gui.enter_mode("Wire Label")
     mapper = _Mapper()
     cal = mapper.calibrate(gui)
     if cal:
@@ -1139,9 +1228,9 @@ def tool_proteus_add_note(args):
     if prep:
         return prep
     if kind == "script":
-        gui.invoke_menu("Place", "Script")
+        gui.enter_mode("Text Script")
     else:
-        gui.invoke_menu("Place", "Text") or gui.invoke_menu("Place", "2D Graphics Text")
+        gui.enter_mode("2D Graphics Text") or gui.enter_mode("Text Script")
     mapper = _Mapper()
     place_err = _place_at(gui, mapper, x, y)
     if place_err:
