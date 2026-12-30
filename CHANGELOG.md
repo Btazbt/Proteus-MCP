@@ -26,6 +26,7 @@ Hardware test of `18c7697` on Proteus 8.16:
 - A missing donor device lists the closest donor devices. `substitute: true` places the first suggestion.
 - The active sheet is saved per project. `proteus_draw_wire` returns the wire id that `proteus_read_schematic` reports. `proteus_create_sheet` stores both `name` and `title`, and leaves the root sheet unchanged.
 - Component labels sit outside the rotated symbol body, with room for the text width. Net labels sit half a grid off the wire. `proteus_place_terminal` returns the saved wire id. BAT85 suggestions prefer Schottky diodes and omit unrelated parts such as AT89C51.
+- Diode label collision uses the symbol graphics box and a character width of 0.6 times the font height. Colliding labels are stacked above and below the body. Net labels are stored 127000 above the wire. Wire ids are hashes of endpoints and connections, so a later edit does not renumber them.
 - Schematic editing tools: `proteus_create_sheet`, `proteus_switch_sheet`, `proteus_place_device`, `proteus_edit_component`, `proteus_draw_wire`, `proteus_place_terminal`, `proteus_place_net_label`, `proteus_add_note`, `proteus_save_project`, and `proteus_delete_component`.
 
 ### Fixed

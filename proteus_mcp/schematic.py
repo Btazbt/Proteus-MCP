@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime
 import difflib
+import hashlib
 import json
 import os
 import shutil
@@ -313,14 +314,63 @@ def _jsonable(value):
     return value
 
 
+def _wire_connections(project, sheet, file_id):
+    names = []
+    for component in project.components(sheet):
+        for pin in component.get("pins") or []:
+            if pin.get("wire") == file_id:
+                names.append(f"{component['ref']}.{pin.get('number') or pin.get('name') or pin.get('index')}")
+    for terminal in project.terminals(sheet):
+        if terminal.get("wire") == file_id:
+            names.append(f"TERM:{terminal.get('device')}:{terminal.get('label') or ''}")
+    return names
+
+
+def _stable_wire_id(points, connections):
+    """Identify a wire by its endpoints and connections, not by its file offset."""
+    if not points:
+        ends = []
+    else:
+        ends = sorted((tuple(points[0]), tuple(points[-1])))
+    blob = repr((ends, sorted(connections))).encode("utf-8")
+    return hashlib.sha1(blob).hexdigest()[:16]
+
+
+def _stable_wire_map(project, sheet):
+    mapping = {}
+    for wire in project.wires(sheet):
+        mapping[wire["id"]] = _stable_wire_id(wire.get("points") or [], _wire_connections(project, sheet, wire["id"]))
+    return mapping
+
+
 def _sheet_snapshot(project, sheet):
+    wires = project.wires(sheet)
+    mapping = _stable_wire_map(project, sheet)
+    stable_wires = []
+    for wire in wires:
+        item = dict(wire)
+        item["id"] = mapping.get(wire["id"], wire["id"])
+        stable_wires.append(item)
+    components = project.components(sheet)
+    for component in components:
+        for pin in component.get("pins") or []:
+            if pin.get("wire"):
+                pin["wire"] = mapping.get(pin["wire"], pin["wire"])
+    terminals = project.terminals(sheet)
+    for terminal in terminals:
+        if terminal.get("wire"):
+            terminal["wire"] = mapping.get(terminal["wire"], terminal["wire"])
+    labels = project.labels(sheet)
+    for label in labels:
+        if label.get("wire"):
+            label["wire"] = mapping.get(label["wire"], label["wire"])
     return {
         "sheets": project.sheets(),
-        "components": project.components(sheet),
-        "wires": project.wires(sheet),
+        "components": components,
+        "wires": stable_wires,
         "nets": project.nets(sheet),
-        "terminals": project.terminals(sheet),
-        "labels": project.labels(sheet),
+        "terminals": terminals,
+        "labels": labels,
         "notes": project.notes(sheet),
     }
 
@@ -555,16 +605,18 @@ def _donor_component_value(donor, device):
     return ""
 
 
-_FONT_WIDTH = 101_600
-_TEXT_HEIGHT = GRID // 2
+# Proteus default label font height is one grid. Character width is about 0.6 of that.
+_TEXT_HEIGHT = GRID
+_CHAR_WIDTH = int(0.6 * _TEXT_HEIGHT)
+_LABEL_GAP = _CHAR_WIDTH
 
 
 def _text_width(text):
-    return max(1, len(text or "")) * _FONT_WIDTH
+    return max(1, len(text or "")) * _CHAR_WIDTH
 
 
 def _label_box(x, y, text):
-    return (int(x), int(y), int(x) + _text_width(text), int(y) + _TEXT_HEIGHT)
+    return (int(x), int(y), int(x) + _text_width(text) + _LABEL_GAP, int(y) + _TEXT_HEIGHT)
 
 
 def _boxes_overlap(a, b):
@@ -583,17 +635,28 @@ def _symbol_local_points(project, device):
     if entry is None:
         return points
     raw = entry.raw
-    # Symbol coordinates are 10 nm values, usually multiples of 1 thou.
-    for offset in range(0, max(0, len(raw) - 8), 4):
-        x = int.from_bytes(raw[offset:offset + 4], "little", signed=True)
-        y = int.from_bytes(raw[offset + 4:offset + 8], "little", signed=True)
-        if x % 2540 or y % 2540:
-            continue
-        if abs(x) > 20 * GRID or abs(y) > 20 * GRID:
-            continue
-        if x == 0 and y == 0:
-            continue
-        points.append((x, y))
+    nl = raw[0]
+    hdr = 1 + nl
+    if hdr + 32 > len(raw):
+        return points
+    gfx_count = int.from_bytes(raw[hdr + 24:hdr + 28], "little")
+    offset = hdr + 32
+    for _ in range(gfx_count):
+        if offset + 4 > len(raw):
+            break
+        rlen = int.from_bytes(raw[offset:offset + 4], "little")
+        if rlen < 8 or offset + rlen > len(raw):
+            break
+        body = raw[offset + 4:offset + rlen]
+        for pos in range(0, max(0, len(body) - 8), 4):
+            x = int.from_bytes(body[pos:pos + 4], "little", signed=True)
+            y = int.from_bytes(body[pos + 4:pos + 8], "little", signed=True)
+            if x % 2540 or y % 2540:
+                continue
+            if abs(x) > 20 * GRID or abs(y) > 20 * GRID:
+                continue
+            points.append((x, y))
+        offset += rlen
     return points
 
 
@@ -683,14 +746,9 @@ def _offset_component_labels(project, sheet, ref, donor=None, device=None):
         or _boxes_overlap(ref_box, value_box)
     )
     if needs_place or not donor_offsets:
-        vertical = (max_y - min_y) > (max_x - min_x)
-        mid_y = (min_y + max_y) // 2
-        if vertical:
-            target["labels"][0]["xy"] = [min_x - GRID - _text_width(ref_text), mid_y]
-            target["labels"][1]["xy"] = [max_x + GRID, mid_y]
-        else:
-            target["labels"][0]["xy"] = [min_x, max_y + GRID]
-            target["labels"][1]["xy"] = [min_x, min_y - GRID - _TEXT_HEIGHT]
+        # Stack the ref above the body and the value below it.
+        target["labels"][0]["xy"] = [min_x, max_y + GRID // 2]
+        target["labels"][1]["xy"] = [min_x, min_y - GRID // 2 - _TEXT_HEIGHT]
     target["labels"][2]["xy"] = [min_x, min_y - GRID]
     target["labels"][3]["xy"] = [min_x, min_y - 2 * GRID]
 
@@ -717,10 +775,10 @@ def _offset_wire_label(project, sheet, label):
             horizontal = abs(points[-1][0] - points[0][0]) >= abs(points[-1][1] - points[0][1])
             if horizontal:
                 wire_y = points[0][1] if points[0][1] == points[-1][1] else mid_y
-                item["xy"] = [mid_x, wire_y + GRID // 2]
+                item["xy"] = [mid_x, wire_y + 127000]
             else:
                 wire_x = points[0][0] if points[0][0] == points[-1][0] else mid_x
-                item["xy"] = [wire_x + GRID // 2, mid_y]
+                item["xy"] = [wire_x + 127000, mid_y]
 
 
 def tool_proteus_place_device(args):
@@ -1000,8 +1058,10 @@ def tool_proteus_draw_wire(args):
         stable = wires[-1] if wires else None
     payload = _jsonable(drawn)
     if stable:
-        payload["wire_id"] = stable["id"]
-        payload["id"] = stable["id"]
+        mapping = _stable_wire_map(reparsed, sheet)
+        stable_id = mapping.get(stable["id"], stable["id"])
+        payload["wire_id"] = stable_id
+        payload["id"] = stable_id
         payload["points"] = _jsonable(stable["points"])
     return _ok("wire_drawn", project_path=path, backup=backup, **payload)
 
@@ -1090,8 +1150,10 @@ def tool_proteus_place_terminal(args):
     )
     payload = dict(placed)
     if saved and saved.get("wire"):
-        payload["wire_id"] = saved["wire"]
-        payload["wire"] = saved["wire"]
+        mapping = _stable_wire_map(reparsed, sheet)
+        stable_id = mapping.get(saved["wire"], saved["wire"])
+        payload["wire_id"] = stable_id
+        payload["wire"] = stable_id
     return _ok("terminal_placed", project_path=path, backup=backup, **payload)
 
 

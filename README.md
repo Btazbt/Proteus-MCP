@@ -174,6 +174,8 @@ Schematic coordinates are the same 10 nm units stored in the `.pdsprj` file (`0.
 
 Pin arguments that are strings match the pin name or pin number. A JSON integer is a zero-based pin index. `proteus_draw_wire` succeeds only when those specific pins share a net.
 
+Wire ids are hashes of the wire endpoints and the pins or terminals connected to that wire. `proteus_read_schematic`, `proteus_draw_wire`, and `proteus_place_terminal` report the same id. The id stays the same when a later edit moves other objects in the file. It changes only when that wire's endpoints or connections change.
+
 Projects with `ROOT.CDB` older than version 7, or with a `PROJECT.XML` release older than Proteus 8.16, can be read. Sheet title changes are allowed. Any edit that adds, changes, or removes schematic objects is refused with `Project is in an older Proteus format (CDB v2). Open and save it in Proteus 8.16 first.` The version in that message is the file's CDB version.
 
 The active sheet is stored in `%LOCALAPPDATA%\proteus_mcp\active_sheets.json`, or under `PROTEUS_MCP_STATE`. `proteus_launch` returns an error when the window is a Fatal Error, Internal Exception, or Labcenter crash-report dialog.

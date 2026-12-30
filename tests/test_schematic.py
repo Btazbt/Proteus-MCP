@@ -258,15 +258,10 @@ class SchematicToolTests(unittest.TestCase):
         pin_xs = [pin["x"] for pin in component["pins"]]
         _, section = project._resolve_section(0)
         labels = next(obj["labels"] for obj in section.objects if obj["type"] == "component")
-        ref_box_right = labels[0]["xy"][0] + len(labels[0]["text"]) * 101_600
-        self.assertLessEqual(ref_box_right, min(pin_xs) - GRID // 2)
-        self.assertGreaterEqual(labels[1]["xy"][0], max(pin_xs) + GRID // 2)
-        self.assertFalse(
-            labels[0]["xy"][0] < labels[1]["xy"][0] + len(labels[1]["text"]) * 101_600
-            and labels[1]["xy"][0] < labels[0]["xy"][0] + len(labels[0]["text"]) * 101_600
-            and labels[0]["xy"][1] < labels[1]["xy"][1] + GRID // 2
-            and labels[1]["xy"][1] < labels[0]["xy"][1] + GRID // 2
-        )
+        pin_ys = [pin["y"] for pin in component["pins"]]
+        self.assertGreaterEqual(labels[0]["xy"][1], max(pin_ys) + GRID // 2)
+        self.assertLessEqual(labels[1]["xy"][1] + GRID, min(pin_ys) - GRID // 2)
+        self.assertNotEqual(labels[0]["xy"][1], labels[1]["xy"][1])
 
     def test_horizontal_ref_sits_above_the_body(self):
         placed = tool_proteus_place_device(self._args(device="RES", x=0, y=0, rotation=0, ref="R1"))
@@ -289,7 +284,47 @@ class SchematicToolTests(unittest.TestCase):
         report = tool_proteus_read_schematic(self._args())
         wire_y = report["wires"][0]["points"][0][1]
         label = next(item for item in report["labels"] if item["text"] == "NETA")
-        self.assertGreaterEqual(abs(label["y"] - wire_y), GRID // 2)
+        self.assertEqual(label["y"], wire_y + 127000)
+
+    def test_diode_labels_clear_body_and_each_other(self):
+        write_donor_project(os.path.join(self.folder, "diode.pdsprj"), device="1N4148", ref="D2", value="1N4148")
+        placed = tool_proteus_place_device({
+            "project_path": self.path,
+            "donor_path": os.path.join(self.folder, "diode.pdsprj"),
+            "device": "1N4148",
+            "x": 0,
+            "y": 0,
+            "ref": "D2",
+            "value": "1N4148",
+        })
+        self.assertTrue(placed.get("verified"), placed)
+        project = PdsprjProject.open(self.path)
+        _, section = project._resolve_section(0)
+        labels = next(obj["labels"] for obj in section.objects if obj["type"] == "component")
+        char = int(0.6 * GRID)
+        ref_right = labels[0]["xy"][0] + len("D2") * char
+        value_left = labels[1]["xy"][0]
+        self.assertGreaterEqual(labels[0]["xy"][1], GRID + GRID // 2)
+        self.assertLessEqual(labels[1]["xy"][1] + GRID, -GRID - GRID // 2)
+        separated = (
+            labels[0]["xy"][1] >= labels[1]["xy"][1] + GRID
+            or labels[1]["xy"][1] >= labels[0]["xy"][1] + GRID
+            or ref_right + char <= value_left
+            or value_left + len("1N4148") * char + char <= labels[0]["xy"][0]
+        )
+        self.assertTrue(separated)
+
+    def test_wire_id_stays_stable_after_a_later_label(self):
+        tool_proteus_place_device(self._args(device="RES", x=0, y=0, ref="R1"))
+        tool_proteus_place_device(self._args(device="RES", x=8 * GRID, y=0, ref="R2"))
+        wired = tool_proteus_draw_wire(self._args(from_ref="R1", from_pin="2", to_ref="R2", to_pin="1"))
+        self.assertTrue(wired.get("verified"), wired)
+        before = wired["wire_id"]
+        noted = tool_proteus_add_note(self._args(text="later", x=0, y=-4 * GRID))
+        self.assertTrue(noted.get("verified"), noted)
+        report = tool_proteus_read_schematic(self._args())
+        self.assertEqual(report["wires"][0]["id"], before)
+        self.assertIsInstance(before, str)
 
     def test_terminal_wire_id_matches_the_saved_wire(self):
         tool_proteus_place_device(self._args(device="RES", x=0, y=0, ref="R1"))

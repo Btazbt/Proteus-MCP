@@ -17,16 +17,21 @@ from proteus_mcp.pdsprj_format import (
 )
 
 
-def _device_entry(name, pins):
+def _device_entry(name, pins, graphics=None):
     pin_blob = b""
     for x, y, angle, glyph, pname, pnum in pins:
         pin_blob += b"\x00\x00\x00\x00" + struct.pack("<iihH", int(x), int(y), int(angle), 0)
         pin_blob += glyph.encode("latin-1") + b"\x00"
         pin_blob += pname.encode("latin-1") + b"\x00"
         pin_blob += pnum.encode("latin-1") + b"\x00"
-    size = 4 + 24 + len(pin_blob)
-    header = struct.pack("<IIIIIIII", 0, size, size, len(pins), 0x10001, 0, 0, 1)
-    return _pstr(name) + header + pin_blob
+    gfx_blob = b""
+    graphics = graphics or []
+    for x1, y1, x2, y2 in graphics:
+        body = struct.pack("<iiii", int(x1), int(y1), int(x2), int(y2))
+        gfx_blob += struct.pack("<I", 4 + len(body)) + body
+    size = 4 + 24 + len(gfx_blob) + len(pin_blob)
+    header = struct.pack("<IIIIIIII", 0, size, size, len(pins), 0x10001, 0, len(graphics), 1)
+    return _pstr(name) + header + gfx_blob + pin_blob
 
 
 def _symbol_entry(name):
@@ -194,7 +199,7 @@ def write_donor_project(path, device="RES", ref="R1", value="10k"):
         [_RES if device == "RES" else _device_entry(device, [
             (-GRID, 0, 0, "$PINSHORT", "1", "1"),
             (GRID, 0, 1800, "$PINSHORT", "2", "2"),
-        ])],
+        ], graphics=[(-GRID, -GRID, GRID, GRID)] if device != "RES" else None)],
         _SYMBOLS,
     )
     cdb = _cdb(
