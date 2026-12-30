@@ -101,6 +101,7 @@ def _scan_project(path):
                     "path": path,
                     "ref": component.get("ref"),
                     "sheet": component.get("sheet"),
+                    "pin_count": component.get("pin_count"),
                 }
     return devices, symbols
 

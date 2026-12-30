@@ -258,11 +258,61 @@ class SchematicToolTests(unittest.TestCase):
         pin_xs = [pin["x"] for pin in component["pins"]]
         _, section = project._resolve_section(0)
         labels = next(obj["labels"] for obj in section.objects if obj["type"] == "component")
-        self.assertLess(labels[0]["xy"][0], min(pin_xs))
-        self.assertGreater(labels[1]["xy"][0], max(pin_xs))
+        ref_box_right = labels[0]["xy"][0] + len(labels[0]["text"]) * 101_600
+        self.assertLessEqual(ref_box_right, min(pin_xs) - GRID // 2)
+        self.assertGreaterEqual(labels[1]["xy"][0], max(pin_xs) + GRID // 2)
+        self.assertFalse(
+            labels[0]["xy"][0] < labels[1]["xy"][0] + len(labels[1]["text"]) * 101_600
+            and labels[1]["xy"][0] < labels[0]["xy"][0] + len(labels[0]["text"]) * 101_600
+            and labels[0]["xy"][1] < labels[1]["xy"][1] + GRID // 2
+            and labels[1]["xy"][1] < labels[0]["xy"][1] + GRID // 2
+        )
+
+    def test_horizontal_ref_sits_above_the_body(self):
+        placed = tool_proteus_place_device(self._args(device="RES", x=0, y=0, rotation=0, ref="R1"))
+        self.assertTrue(placed.get("verified"), placed)
+        project = PdsprjProject.open(self.path)
+        component = project.components(0)[0]
+        pin_ys = [pin["y"] for pin in component["pins"]]
+        _, section = project._resolve_section(0)
+        labels = next(obj["labels"] for obj in section.objects if obj["type"] == "component")
+        self.assertGreaterEqual(labels[0]["xy"][1], max(pin_ys) + GRID // 2)
+        self.assertLessEqual(labels[1]["xy"][1], min(pin_ys) - GRID // 2)
+
+    def test_net_label_clears_the_wire(self):
+        tool_proteus_place_device(self._args(device="RES", x=0, y=0, ref="R1"))
+        tool_proteus_place_device(self._args(device="RES", x=8 * GRID, y=0, ref="R2"))
+        wired = tool_proteus_draw_wire(self._args(from_ref="R1", from_pin="2", to_ref="R2", to_pin="1"))
+        self.assertTrue(wired.get("verified"), wired)
+        labeled = tool_proteus_place_net_label(self._args(name="NETA", wire_index=0))
+        self.assertTrue(labeled.get("verified"), labeled)
+        report = tool_proteus_read_schematic(self._args())
+        wire_y = report["wires"][0]["points"][0][1]
+        label = next(item for item in report["labels"] if item["text"] == "NETA")
+        self.assertGreaterEqual(abs(label["y"] - wire_y), GRID // 2)
+
+    def test_terminal_wire_id_matches_the_saved_wire(self):
+        tool_proteus_place_device(self._args(device="RES", x=0, y=0, ref="R1"))
+        placed = tool_proteus_place_terminal(self._args(
+            kind="ground", x=-4 * GRID, y=-2 * GRID, name="GND", connect_ref="R1", connect_pin="1",
+        ))
+        self.assertTrue(placed.get("verified"), placed)
+        report = tool_proteus_read_schematic(self._args())
+        self.assertEqual(placed["wire_id"], report["terminals"][0]["wire"])
+        self.assertIn(placed["wire_id"], [wire["id"] for wire in report["wires"]])
+        self.assertNotEqual(placed["wire_id"], 1879048193)
+
+    def test_schema_documents_substitute_and_sheet_name(self):
+        place = TOOL_MAP["proteus_place_device"]["inputSchema"]["properties"]
+        self.assertIn("substitute", place)
+        self.assertIn("same class", place["substitute"]["description"])
+        created = TOOL_MAP["proteus_create_sheet"]["inputSchema"]["properties"]["name"]["description"]
+        self.assertIn("root sheet is not renamed", created)
 
     def test_missing_device_lists_close_donors(self):
         write_donor_project(os.path.join(self.folder, "bat54.pdsprj"), device="BAT54", ref="D1", value="BAT54")
+        write_donor_project(os.path.join(self.folder, "diode.pdsprj"), device="1N4148", ref="D2", value="1N4148")
+        write_donor_project(os.path.join(self.folder, "mcu.pdsprj"), device="AT89C51", ref="U1", value="AT89C51")
         clear_cache()
         result = tool_proteus_place_device({
             "project_path": self.path,
@@ -271,8 +321,12 @@ class SchematicToolTests(unittest.TestCase):
             "x": 0,
             "y": 0,
         })
+        suggestions = result.get("suggestions") or []
         self.assertIn("BAT54", result.get("error", ""))
-        self.assertIn("BAT54", result.get("suggestions") or [])
+        self.assertEqual(suggestions[0], "BAT54")
+        self.assertIn("1N4148", suggestions)
+        self.assertLess(suggestions.index("BAT54"), suggestions.index("1N4148"))
+        self.assertNotIn("AT89C51", suggestions)
 
     def test_active_sheet_survives_a_new_process(self):
         created = tool_proteus_create_sheet(self._args(name="Power", title="Power stage"))

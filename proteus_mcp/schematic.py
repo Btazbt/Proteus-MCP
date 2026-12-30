@@ -16,7 +16,14 @@ import subprocess
 import tempfile
 
 from proteus_mcp.donor_index import build_index, find_device, find_symbol, samples_dir
-from proteus_mcp.pdsprj_format import GRID, TERMINAL_SYMBOLS, PdsprjError, PdsprjProject
+from proteus_mcp.pdsprj_format import (
+    GRID,
+    TERMINAL_SYMBOLS,
+    PdsprjError,
+    PdsprjProject,
+    _decode_transform,
+    _transform_point,
+)
 
 _LAST_PROJECT = ""
 _ACTIVE_SHEET = {}
@@ -493,18 +500,46 @@ def _resolve_donor(project, device, args):
     )
 
 
+def _device_family(name):
+    upper = (name or "").upper()
+    if upper.startswith(("BAT54", "BAT42", "BAT43", "BAT46", "BAT85")) or upper.startswith("1N581"):
+        return "schottky"
+    if upper.startswith(("1N414", "1N914", "1N4448")):
+        return "signal"
+    if upper.startswith(("AT89", "PIC1", "ATTINY", "ATMEGA", "STM32")):
+        return "mcu"
+    if upper in ("RES", "CAP", "CAPACITOR", "INDUCTOR"):
+        return upper.lower()
+    if upper.startswith("LED"):
+        return "led"
+    return "other"
+
+
 def _device_suggestions(device, args):
     index = build_index(samples=args.get("samples_dir"), donors=args.get("donors"))
-    available = []
+    wanted = _device_family(device)
+    requested = find_device(device, samples=args.get("samples_dir"), donors=args.get("donors"))
+    wanted_pins = (requested or {}).get("pin_count")
+    ranked = []
     for record in index.get("devices", {}).values():
         name = record.get("device")
-        if name and name not in available:
-            available.append(name)
-    preferred = [name for name in DEVICE_SUBSTITUTES.get(device.upper(), ()) if find_device(name, samples=args.get("samples_dir"), donors=args.get("donors"))]
-    close = difflib.get_close_matches(device.upper(), [name.upper() for name in available], n=5, cutoff=0.45)
+        if not name or name.upper() == device.upper():
+            continue
+        family = _device_family(name)
+        if wanted != "other" and family != wanted and not (wanted == "schottky" and family == "signal"):
+            continue
+        if wanted == "other" and family == "mcu" and _device_family(device) != "mcu":
+            continue
+        family_rank = 0 if family == wanted else 1
+        pin_rank = 0
+        if wanted_pins and record.get("pin_count"):
+            pin_rank = abs(int(record["pin_count"]) - int(wanted_pins))
+        similarity = difflib.SequenceMatcher(None, device.upper(), name.upper()).ratio()
+        ranked.append((family_rank, pin_rank, -similarity, name))
+    ranked.sort()
     ordered = []
-    for name in preferred + [item for item in available if item.upper() in close]:
-        if name not in ordered and name.upper() != device.upper():
+    for _, _, _, name in ranked:
+        if name not in ordered:
             ordered.append(name)
     return ordered[:5]
 
@@ -520,33 +555,144 @@ def _donor_component_value(donor, device):
     return ""
 
 
-def _offset_component_labels(project, sheet, ref):
-    """Place ref and value outside the rotated pin bounding box."""
-    components = project.components(sheet)
-    match = next((item for item in components if item.get("ref") == ref), None)
-    if not match:
-        return
-    xs = [match["x"]]
-    ys = [match["y"]]
-    for pin in match.get("pins") or []:
+_FONT_WIDTH = 101_600
+_TEXT_HEIGHT = GRID // 2
+
+
+def _text_width(text):
+    return max(1, len(text or "")) * _FONT_WIDTH
+
+
+def _label_box(x, y, text):
+    return (int(x), int(y), int(x) + _text_width(text), int(y) + _TEXT_HEIGHT)
+
+
+def _boxes_overlap(a, b):
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _symbol_local_points(project, device):
+    points = []
+    library = project.dsn.library
+    if library is None:
+        return points
+    for pin in library.device_pins(device):
+        points.append((pin["x"], pin["y"]))
+        points.append((pin["conn_x"], pin["conn_y"]))
+    entry = library.get_device(device)
+    if entry is None:
+        return points
+    raw = entry.raw
+    # Symbol coordinates are 10 nm values, usually multiples of 1 thou.
+    for offset in range(0, max(0, len(raw) - 8), 4):
+        x = int.from_bytes(raw[offset:offset + 4], "little", signed=True)
+        y = int.from_bytes(raw[offset + 4:offset + 8], "little", signed=True)
+        if x % 2540 or y % 2540:
+            continue
+        if abs(x) > 20 * GRID or abs(y) > 20 * GRID:
+            continue
+        if x == 0 and y == 0:
+            continue
+        points.append((x, y))
+    return points
+
+
+def _component_body_box(project, component):
+    rot = int(round(float(component.get("rotation") or 0) * 10))
+    mirror = int(component.get("mirror") or 0)
+    xs = [component["x"]]
+    ys = [component["y"]]
+    for lx, ly in _symbol_local_points(project, component.get("device") or ""):
+        dx, dy = _transform_point(lx, ly, rot, mirror)
+        xs.append(component["x"] + dx)
+        ys.append(component["y"] + dy)
+    for pin in component.get("pins") or []:
         if "x" in pin and "y" in pin:
             xs.append(pin["x"])
             ys.append(pin["y"])
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
-    _, sec = project._resolve_section(sheet)
-    for obj in sec.objects or []:
-        if obj.get("type") != "component" or obj["labels"][0]["text"] != ref:
+    # A vertical two-pin part has pin endpoints on one line. Give the body width.
+    if max_x - min_x < GRID:
+        min_x -= GRID // 2
+        max_x += GRID // 2
+    if max_y - min_y < GRID:
+        min_y -= GRID // 2
+        max_y += GRID // 2
+    return min_x, min_y, max_x, max_y
+
+
+def _donor_label_offsets(donor, device):
+    try:
+        donor_proj = donor if isinstance(donor, PdsprjProject) else PdsprjProject.open(donor)
+    except (OSError, PdsprjError):
+        return None
+    for section in donor_proj.dsn.sections:
+        if not section.objects:
             continue
-        if (max_y - min_y) > (max_x - min_x):
-            obj["labels"][0]["xy"] = [min_x - GRID, (min_y + max_y) // 2]
-            obj["labels"][1]["xy"] = [max_x + GRID // 2, (min_y + max_y) // 2]
-        else:
-            obj["labels"][0]["xy"] = [min_x, max_y + GRID // 2]
-            obj["labels"][1]["xy"] = [min_x, min_y - GRID]
-        obj["labels"][2]["xy"] = [min_x - GRID, min_y - GRID]
-        obj["labels"][3]["xy"] = [min_x - GRID, min_y - 2 * GRID]
+        for obj in section.objects:
+            if obj.get("type") != "component" or obj.get("device", "").upper() != device.upper():
+                continue
+            rot, mirror = _decode_transform(obj["transform"])
+            origin = obj["origin"]
+            offsets = []
+            for label in obj["labels"][:2]:
+                offsets.append((label["xy"][0] - origin[0], label["xy"][1] - origin[1], rot, mirror))
+            return offsets
+    return None
+
+
+def _offset_component_labels(project, sheet, ref, donor=None, device=None):
+    """Place ref and value clear of the rotated body, using donor offsets when they fit."""
+    components = project.components(sheet)
+    match = next((item for item in components if item.get("ref") == ref), None)
+    if not match:
         return
+    body = _component_body_box(project, match)
+    min_x, min_y, max_x, max_y = body
+    _, sec = project._resolve_section(sheet)
+    target = None
+    for obj in sec.objects or []:
+        if obj.get("type") == "component" and obj["labels"][0]["text"] == ref:
+            target = obj
+            break
+    if target is None:
+        return
+
+    placed_rot = int(round(float(match.get("rotation") or 0) * 10))
+    placed_mirror = int(match.get("mirror") or 0)
+    donor_offsets = _donor_label_offsets(donor, device or match.get("device") or "") if donor else None
+    if donor_offsets and len(donor_offsets) >= 2:
+        donor_rot = donor_offsets[0][2]
+        donor_mirror = donor_offsets[0][3]
+        for index in (0, 1):
+            dx, dy = donor_offsets[index][0], donor_offsets[index][1]
+            # Undo the donor orientation, then apply the placed orientation.
+            ux, uy = _transform_point(dx, dy, -donor_rot, donor_mirror)
+            px, py = _transform_point(ux, uy, placed_rot, placed_mirror)
+            target["labels"][index]["xy"] = [match["x"] + px, match["y"] + py]
+
+    ref_text = target["labels"][0]["text"]
+    value_text = target["labels"][1]["text"]
+    ref_box = _label_box(target["labels"][0]["xy"][0], target["labels"][0]["xy"][1], ref_text)
+    value_box = _label_box(target["labels"][1]["xy"][0], target["labels"][1]["xy"][1], value_text)
+    body_box = (min_x, min_y, max_x, max_y)
+    needs_place = (
+        _boxes_overlap(ref_box, body_box)
+        or _boxes_overlap(value_box, body_box)
+        or _boxes_overlap(ref_box, value_box)
+    )
+    if needs_place or not donor_offsets:
+        vertical = (max_y - min_y) > (max_x - min_x)
+        mid_y = (min_y + max_y) // 2
+        if vertical:
+            target["labels"][0]["xy"] = [min_x - GRID - _text_width(ref_text), mid_y]
+            target["labels"][1]["xy"] = [max_x + GRID, mid_y]
+        else:
+            target["labels"][0]["xy"] = [min_x, max_y + GRID]
+            target["labels"][1]["xy"] = [min_x, min_y - GRID - _TEXT_HEIGHT]
+    target["labels"][2]["xy"] = [min_x, min_y - GRID]
+    target["labels"][3]["xy"] = [min_x, min_y - 2 * GRID]
 
 
 def _offset_terminal_label(project, sheet, x, y):
@@ -570,9 +716,11 @@ def _offset_wire_label(project, sheet, label):
             mid_y = (points[0][1] + points[-1][1]) // 2
             horizontal = abs(points[-1][0] - points[0][0]) >= abs(points[-1][1] - points[0][1])
             if horizontal:
-                item["xy"] = [mid_x, mid_y + GRID // 2]
+                wire_y = points[0][1] if points[0][1] == points[-1][1] else mid_y
+                item["xy"] = [mid_x, wire_y + GRID // 2]
             else:
-                item["xy"] = [mid_x + GRID // 2, mid_y]
+                wire_x = points[0][0] if points[0][0] == points[-1][0] else mid_x
+                item["xy"] = [wire_x + GRID // 2, mid_y]
 
 
 def tool_proteus_place_device(args):
@@ -623,7 +771,7 @@ def tool_proteus_place_device(args):
         )
     except (OSError, PdsprjError, ValueError) as exc:
         return _fail(str(exc), project_path=path, donor_path=str(donor))
-    _offset_component_labels(project, sheet, ref)
+    _offset_component_labels(project, sheet, ref, donor=donor, device=placed_device)
 
     def verify(reparsed):
         matches = [item for item in reparsed.components(sheet) if item.get("ref") == ref]
@@ -930,7 +1078,21 @@ def tool_proteus_place_terminal(args):
     backup = _commit(path, project, verify)
     if isinstance(backup, dict):
         return backup
-    return _ok("terminal_placed", project_path=path, backup=backup, **placed)
+    reparsed, err = _load(path)
+    if err:
+        return err
+    saved = next(
+        (
+            item for item in reparsed.terminals(sheet)
+            if item.get("x") == int(args["x"]) and item.get("y") == int(args["y"])
+        ),
+        None,
+    )
+    payload = dict(placed)
+    if saved and saved.get("wire"):
+        payload["wire_id"] = saved["wire"]
+        payload["wire"] = saved["wire"]
+    return _ok("terminal_placed", project_path=path, backup=backup, **payload)
 
 
 def _nearest_wire(project, sheet, x, y):
@@ -1104,7 +1266,7 @@ SCHEMATIC_TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Sheet title when title is omitted."},
+                "name": {"type": "string", "description": "DSN sheet name for the new sheet only. The root sheet is not renamed. Title defaults to this name when title is omitted."},
                 "title": {"type": "string", "description": "Sheet title stored in ROOT.CDB."},
                 "project_path": {"type": "string"},
                 "force": {"type": "boolean", "description": "Edit even if Proteus appears to have the file open."},
@@ -1148,6 +1310,7 @@ SCHEMATIC_TOOLS = [
                 "donors": {"description": "Extra donor project path or folder."},
                 "project_path": {"type": "string"},
                 "force": {"type": "boolean"},
+                "substitute": {"type": "boolean", "description": "When the device is missing, place the closest donor device of the same class and report the substitution."},
             },
             "required": ["device", "x", "y", "project_path"],
         },
