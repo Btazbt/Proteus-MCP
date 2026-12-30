@@ -210,6 +210,7 @@ from proteus_mcp.schematic import parse_cursor_coords, parse_sheet_status
 class WindowsGui(SchematicGui):
     def __init__(self):
         self._target = None
+        self._clicks = []
 
     def sleep(self, seconds):
         time.sleep(seconds)
@@ -396,15 +397,16 @@ class WindowsGui(SchematicGui):
         return True
 
     def click(self, x, y, double=False):
-        # SetCursorPos and mouse_event share the physical coordinate space used
-        # for calibration. SendInput absolute coords can miss on a scaled display.
-        user32.SetCursorPos(int(x), int(y))
-        time.sleep(0.04)
-        for _ in range(2 if double else 1):
-            user32.mouse_event(0x0002, 0, 0, 0, 0)
-            time.sleep(0.03)
-            user32.mouse_event(0x0004, 0, 0, 0, 0)
-            time.sleep(0.05)
+        from proteus_mcp import server
+        hwnd = self._hwnd()
+        if hwnd:
+            server.force_foreground(hwnd)
+        self._clicks.append((int(x), int(y), bool(double)))
+        # Real SendInput click. PostMessage to the canvas is ignored by Proteus.
+        server.send_mouse_click(int(x), int(y))
+        if double:
+            time.sleep(0.06)
+            server.send_mouse_click(int(x), int(y))
         time.sleep(0.2)
         return True
 
@@ -427,27 +429,30 @@ class WindowsGui(SchematicGui):
         hwnd = self._hwnd()
         if not hwnd:
             return None
-        title = (self.window_title() or "").lower()
-        best = None
-        best_score = -1
-        for child in self._children(hwnd):
-            if (child.get("class") or "") != "ListBox":
-                continue
+        children = self._children(hwnd)
+        panels = []
+        for child in children:
+            caption = (child.get("text") or "").strip().upper()
+            if caption in ("DEVICES", "TERMINALS") and (child.get("class") or "") == "LX_APPLN_DClkNoDC":
+                panels.append(child)
+        lists = [child for child in children if (child.get("class") or "") == "ListBox"]
+        for panel in panels:
+            pl, pt, pr, pb = panel["rect"]
+            for child in lists:
+                left, top, right, bottom = child["rect"]
+                if left >= pl - 4 and right <= pr + 4 and top >= pt - 4 and bottom <= pb + 8:
+                    return child["hwnd"]
+        # Fallback: the tall ListBox on the left side of the schematic window.
+        left_lists = []
+        main = _window_rect(hwnd)
+        for child in lists:
             left, top, right, bottom = child["rect"]
-            if right - left < 40 or bottom - top < 40:
-                continue
-            items = self._list_items(child["hwnd"])
-            # The project name is not a device list. Prefer theDEVICES selector.
-            if items and all(item.lower() in title or item.lower().endswith(".pdsprj") for item in items):
-                continue
-            score = len(items)
-            caption = (child.get("text") or "").lower()
-            if "device" in caption or any(item.upper() in ("GROUND", "POWER", "AND", "RES") for item in items):
-                score += 20
-            if score > best_score:
-                best = child["hwnd"]
-                best_score = score
-        return best
+            if right - left >= 40 and bottom - top >= 80 and left < main[0] + 220:
+                left_lists.append(child)
+        if left_lists:
+            left_lists.sort(key=lambda item: item["rect"][3] - item["rect"][1], reverse=True)
+            return left_lists[0]["hwnd"]
+        return None
 
     def object_selector_items(self):
         handle = self._selector_list()
@@ -502,6 +507,10 @@ class WindowsGui(SchematicGui):
         best = None
         best_area = 0
         for child in self._children(hwnd):
+            if (child.get("class") or "") == "LX_APPLN_OwnDC":
+                left, top, right, bottom = child["rect"]
+                if right - left > 200 and bottom - top > 200:
+                    return left, top, right, bottom
             left, top, right, bottom = child["rect"]
             width, height = right - left, bottom - top
             if width < 200 or height < 200:
@@ -509,7 +518,6 @@ class WindowsGui(SchematicGui):
             class_name = (child.get("class") or "").lower()
             if class_name in ("toolbarwindow32", "listbox", "systabcontrol32", "button"):
                 continue
-            # The editing window is the large child to the right of the selector.
             if left < main[0] + 80:
                 continue
             area = width * height
@@ -564,64 +572,135 @@ class WindowsGui(SchematicGui):
             return ""
         return text or ""
 
-    def sheet_status(self):
+    def _status_panes(self):
+        """Owner-drawn status children. Left pane is the sheet, right pane is the cursor."""
         hwnd = self._hwnd()
         if not hwnd:
-            return ""
-        texts = []
+            return None, None
+        rebars = [
+            child for child in self._children(hwnd)
+            if (child.get("class") or "") == "ReBarWindow32"
+        ]
+        if not rebars:
+            return None, None
+        rebars.sort(key=lambda item: item["rect"][1], reverse=True)
+        bar = rebars[0]["rect"]
+        panes = []
         for child in self._children(hwnd):
-            text = (child.get("text") or "").strip()
+            if (child.get("class") or "") != "LX_APPLN_NoDC":
+                continue
+            if (child.get("text") or "").strip():
+                continue
+            left, top, right, bottom = child["rect"]
+            if top < bar[1] - 8 or bottom > bar[3] + 8:
+                continue
+            if right - left < 40:
+                continue
+            panes.append(child["rect"])
+        panes.sort(key=lambda rect: rect[0])
+        if len(panes) >= 2:
+            return panes[0], panes[-1]
+        if len(panes) == 1:
+            return panes[0], panes[0]
+        return None, None
+
+    def sheet_status(self):
+        sheet_pane, _coords = self._status_panes()
+        if sheet_pane:
+            text = self._ocr_rect(sheet_pane, "proteus_mcp_sheet.png")
             if text:
-                texts.append(text)
-        native = " | ".join(texts)
-        if parse_sheet_status(native):
-            return native
+                return text
         return self._ocr_rect(self._bottom_bar_rect(False), "proteus_mcp_sheet.png")
 
     def cursor_coords(self):
-        if not self._hwnd():
-            return None
-        for right_only in (True, False):
-            text = self._ocr_rect(self._bottom_bar_rect(right_only), "proteus_mcp_cursor.png")
+        _sheet, coords_pane = self._status_panes()
+        if coords_pane:
+            text = self._ocr_rect(coords_pane, "proteus_mcp_cursor.png")
             coords = parse_cursor_coords(text)
             if coords:
                 return coords
-        shot = self.screenshot_ocr()
-        return parse_cursor_coords((shot or {}).get("ocr_text") or "")
+        text = self._ocr_rect(self._bottom_bar_rect(True), "proteus_mcp_cursor.png")
+        return parse_cursor_coords(text)
+
+    def _dialog_edits(self, dialog):
+        edits = []
+        for child in self._children(dialog):
+            class_name = (child.get("class") or "").lower()
+            if "edit" not in class_name:
+                continue
+            left, top, right, bottom = child["rect"]
+            if right - left < 40 or bottom - top < 8:
+                continue
+            edits.append(child)
+        edits.sort(key=lambda item: (item["rect"][1], item["rect"][0]))
+        return edits
+
+    def _clipboard_text(self):
+        CF_UNICODETEXT = 13
+        user32.OpenClipboard.argtypes = [wintypes.HWND]
+        user32.OpenClipboard.restype = wintypes.BOOL
+        user32.GetClipboardData.argtypes = [wintypes.UINT]
+        user32.GetClipboardData.restype = wintypes.HANDLE
+        user32.CloseClipboard.restype = wintypes.BOOL
+        kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
+        kernel32.GlobalLock.restype = ctypes.c_void_p
+        kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+        if not user32.OpenClipboard(None):
+            return ""
+        try:
+            handle = user32.GetClipboardData(CF_UNICODETEXT)
+            if not handle:
+                return ""
+            pointer = kernel32.GlobalLock(handle)
+            if not pointer:
+                return ""
+            try:
+                return ctypes.wstring_at(pointer)
+            finally:
+                kernel32.GlobalUnlock(handle)
+        finally:
+            user32.CloseClipboard()
 
     def fill_keyword(self, dialog, text):
         wanted = str(text)
-        field = self.control(dialog, class_substr="Edit")
+        edits = self._dialog_edits(dialog)
+        field = edits[0]["hwnd"] if edits else self.control(dialog, class_substr="Edit")
         if field:
             left, top, right, bottom = _window_rect(field)
             self.click((left + right) // 2, (top + bottom) // 2)
-            time.sleep(0.15)
-            self.key("ctrl+a")
+        else:
+            rect = _window_rect(dialog)
+            self.click(rect[0] + 90, rect[1] + 52)
+        time.sleep(0.15)
+        self.key("ctrl+a")
+        if field:
             buf = ctypes.create_unicode_buffer(wanted)
             user32.SendMessageW(field, WM_SETTEXT, 0, ctypes.addressof(buf))
             time.sleep(0.1)
             seen = _window_text(field)
-            if seen == wanted:
+            if seen.strip().lower() == wanted.lower():
                 return seen
-        else:
-            rect = _window_rect(dialog)
-            self.click(rect[0] + 80, rect[1] + 48)
-            time.sleep(0.15)
-            self.key("ctrl+a")
         self.key("ctrl+a")
-        time.sleep(0.05)
         self.type_text(wanted)
-        time.sleep(0.2)
         time.sleep(0.25)
         if field:
             seen = _window_text(field)
             if seen.strip().lower() == wanted.lower():
                 return seen
-        shot = self.screenshot_ocr()
-        ocr = (shot or {}).get("ocr_text") or ""
-        if wanted.lower() in ocr.lower():
+        self.key("ctrl+a")
+        self.key("ctrl+c")
+        time.sleep(0.15)
+        copied = (self._clipboard_text() or "").strip()
+        if copied.lower() == wanted.lower():
+            return copied
+        if field:
+            ocr = self._ocr_rect(_window_rect(field), "proteus_mcp_keyword.png")
+        else:
+            rect = _window_rect(dialog)
+            ocr = self._ocr_rect((rect[0], rect[1], rect[0] + 280, rect[1] + 80), "proteus_mcp_keyword.png")
+        if wanted.lower() in (ocr or "").lower():
             return wanted
-        return ""
+        return copied
 
     def replace_field(self, dialog, current, new):
         field = None
@@ -789,22 +868,39 @@ class WindowsGui(SchematicGui):
         self.screenshot_ocr(shot)
         tree = []
         hwnd = self._hwnd()
+        if not hwnd:
+            from proteus_mcp import server
+            windows = server.find_proteus_windows()
+            if windows:
+                hwnd = windows[0]["hwnd"]
+                self._target = windows[0]
         if hwnd:
             for child in self._children(hwnd):
                 tree.append({
+                    "hwnd": int(child.get("hwnd") or 0),
                     "class": child.get("class"),
                     "text": child.get("text") or "",
                     "rect": list(child.get("rect") or []),
                 })
+        dpi = None
+        try:
+            dpi = int(user32.GetDpiForSystem())
+        except Exception:
+            dpi = None
         record = {
             "error": payload.get("error"),
             "status": payload.get("status"),
-            "canvas": self._canvas_rect(),
-            "editing_rect": self.editing_rect(),
+            "dpi": dpi,
+            "main_hwnd": int(hwnd or 0),
+            "main_rect": list(_window_rect(hwnd)) if hwnd else [],
+            "canvas": list(self._canvas_rect() or []),
+            "editing_rect": list(self.editing_rect() or []),
+            "status_panes": [list(pane) if pane else None for pane in self._status_panes()],
             "selector": self.object_selector_items(),
             "sheet_status": self.sheet_status(),
             "cursor": self.cursor_coords(),
-            "children": tree[:200],
+            "clicks": list(self._clicks),
+            "children": tree,
             "screenshot": shot,
         }
         path = os.path.join(folder, stamp + ".json")

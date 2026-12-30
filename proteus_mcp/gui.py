@@ -132,12 +132,15 @@ def set_gui(gui):
 
 
 def get_gui():
+    global _GUI
     if _GUI is not None:
         return _GUI
     if platform.system() != "Windows":
         return None
     from proteus_mcp.win32_gui import WindowsGui
-    return WindowsGui()
+    # Keep one backend so a failure dump still sees the window prepared by the tool.
+    _GUI = WindowsGui()
+    return _GUI
 
 
 def schematic_unavailable():

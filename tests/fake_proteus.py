@@ -523,9 +523,6 @@ class FakeProteus(SchematicGui):
                 self.dialogs[picker]["open"] = False
             return True
         if self.pending_place and self.pending_place.get("kind") == "device" and not self.skip_place:
-            if not self.placing:
-                self.placing = True
-                return True
             device = self.pending_place["device"]
             ref = self._next_ref(device)
             self._sheet()["components"].append({
@@ -542,18 +539,12 @@ class FakeProteus(SchematicGui):
             self.placing = False
             return True
         if self.pending_place and self.pending_place.get("kind") in ("text", "script"):
-            if not self.placing:
-                self.placing = True
-                return True
             title = "Edit Script Block" if self.pending_place["kind"] == "script" else "Edit Text"
             self._open(title, {257: "", 1: "OK"})
             self.pending_place = None
             self.placing = False
             return True
         if self.pending_place and self.pending_place.get("kind") == "terminal":
-            if not self.placing:
-                self.placing = True
-                return True
             self._sheet()["terminals"].append({
                 "name": "",
                 "symbol": "$TER" + self.pending_place["terminal"],

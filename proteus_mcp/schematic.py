@@ -131,6 +131,10 @@ def parse_sheet_status(text):
     tokens = [tok for tok in cleaned.split() if tok.lower() not in ("no", "messages", "message", "message(s)")]
     if not tokens:
         return None
+    # Toolbar captions are not a sheet status line.
+    joined = cleaned.lower()
+    if "toolbar" in joined or "schematic capture" in joined:
+        return None
     # 'ROOT Root 1' or 'Power Power stage': first token is the sheet name.
     name = tokens[0]
     title = " ".join(tokens[1:]) if len(tokens) > 1 else name
@@ -563,7 +567,8 @@ def tool_proteus_create_sheet(args):
     before_parsed = parse_sheet_status(before_status)
     before_root = cdb_root_name(path)
     before_sheets = _sheet_names(before)
-    if not before_parsed:
+    gui_menu_before = gui.menu_labels("Design")
+    if not before_parsed and not gui_menu_before:
         return _fail(
             "Could not read the current sheet from the status bar before creating a sheet.",
             sheet_status=before_status,
@@ -576,14 +581,23 @@ def tool_proteus_create_sheet(args):
     for _ in range(16):
         gui.sleep(0.25)
         now = parse_sheet_status(gui.sheet_status())
-        if now and now != before_parsed:
+        if now and before_parsed and now != before_parsed:
             switched = True
             break
+        if now and not before_parsed:
+            switched = True
+            break
+    if not switched:
+        # Design menu lists the new sheet by title even when the status OCR lags.
+        menu_now = gui.menu_labels("Design")
+        if len(menu_now) > len(gui_menu_before):
+            switched = True
     if not switched:
         return _fail(
             "New Sheet did not change the current sheet, so properties were not applied.",
             status_before=before_status,
             sheet_status=gui.sheet_status(),
+            design_menu=gui.menu_labels("Design"),
             status="sheet_not_verified",
         )
     dialog = gui.find_dialog("Sheet Properties") or gui.find_dialog("Edit Sheet")
@@ -640,7 +654,13 @@ def tool_proteus_switch_sheet(args):
     if prep:
         return prep
     switched = False
-    if gui.invoke_menu("Design", "Goto Sheet"):
+    for label in gui.menu_labels("Design"):
+        plain = re.sub(r"^\d+\.\s*", "", label).strip()
+        if plain.lower() == name.lower() or name.lower() in plain.lower():
+            if gui.invoke_menu("Design", label):
+                switched = True
+                break
+    if not switched and gui.invoke_menu("Design", "Goto Sheet"):
         dialog = gui.wait_dialog("Goto Sheet") or gui.wait_dialog("Sheet")
         if dialog:
             # Type the sheet name and accept. Native list dialogs also expose OK as id 1.
@@ -800,9 +820,9 @@ def _place_at(gui, mapper, x, y):
     if err:
         return err
     sx, sy = mapper.to_screen(x, y)
+    # Proteus 8.16 places on a single canvas click in the current mode.
     gui.click(sx, sy)
-    gui.sleep(0.15)
-    gui.click(sx, sy)
+    gui.sleep(0.2)
     gui.key("esc")
     return None
 
@@ -1400,11 +1420,7 @@ def tool_proteus_delete_component(args):
     if not gui.close_dialog_cancel(dialog):
         gui.key("esc")
     gui.sleep(0.3)
-    # Find centres the component. Select it, then delete.
-    gui.enter_mode("Selection")
-    rect = gui.editing_rect()
-    if rect:
-        gui.click((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+    # Find has already selected the component. A canvas click can open a script block.
     gui.key("delete")
     gui.sleep(0.3)
     snap, saved = _save_and_snapshot(gui, path)

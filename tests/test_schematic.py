@@ -87,6 +87,9 @@ class SchematicToolTests(unittest.TestCase):
         self.assertEqual(parse_sheet_status("No Messages ROOT - Root sheet 1"), ("ROOT", "Root sheet 1"))
         self.assertEqual(parse_sheet_status("ROOT | \u0007 Root 1"), ("ROOT", "Root 1"))
         self.assertTrue(sheet_status_matches("ROOT | \u0007 Root 1", "ROOT"))
+        self.assertIsNone(parse_sheet_status(
+            "Design Toolbar | Edit Toolbar | View Toolbar | Global Toolbar | Animation | Orientation | 0° | Mode | Schematic Capture | DEVICES"
+        ))
         self.assertTrue(sheet_status_matches("Power - Power stage", "Power", "Power stage"))
         self.assertFalse(sheet_status_matches("ROOT - Root sheet 1", "Power"))
 
