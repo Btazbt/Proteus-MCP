@@ -27,6 +27,7 @@ Hardware test of the schematic tools on Proteus 8.16 SP3:
 - Cursor OCR falls back to the full window, and the parser accepts `+100.0 y: +0.0`.
 - Sheet status parsing accepts `ROOT | \x07 Root 1`. Pick Devices ignores the window title, so `RES` is not confused with `Proteus`. The object selector skips a list that only holds the project name.
 - Schematic clicks use per-monitor DPI awareness and the canvas child rectangle. `PROTEUS_MCP_DEBUG=1` writes a screenshot and control dump to `%TEMP%\\proteus_mcp_debug` on failure.
+- Sheet status and cursor coordinates are OCR'd from the owner-drawn status panes. The device list is the ListBox inside the DEVICES or TERMINALS panel. Canvas clicks use SendInput. Debug dumps reuse the prepared Proteus window and record the child tree, click points, and DPI.
 
 ## 1.0.5
 
