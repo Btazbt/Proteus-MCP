@@ -154,6 +154,27 @@ _RES = _device_entry("RES", [
 _SHEETS = ((1, 1, 1, "Root sheet", 10), (2, 2, 0, "", 0))
 
 
+def write_legacy_project(path):
+    """Proteus 8.0 style header: CDB version 2 and an older PROJECT.XML release."""
+    dsn = _dsn(
+        [(1, "CCT000", 0, b""), (2, "__DEFAULT__", 0, b"")],
+        [],
+        _SYMBOLS,
+    )
+    cdb = bytearray(_cdb(_SHEETS, [], []))
+    cdb[0:4] = (2).to_bytes(4, "little")
+    xml = (
+        b'<?xml version="1.0"?><PROJECT>'
+        b'<TIMESTAMP RELEASE="80" FILEVER="100"/>'
+        b"<TITLE>legacy</TITLE></PROJECT>"
+    )
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("PROJECT.XML", xml)
+        archive.writestr("ROOT.DSN", dsn)
+        archive.writestr("ROOT.CDB", bytes(cdb))
+    return path
+
+
 def write_empty_project(path):
     """One empty root sheet, with terminal symbols already in the library."""
     dsn = _dsn(

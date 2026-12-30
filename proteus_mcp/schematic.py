@@ -8,12 +8,14 @@ that re-read confirms the change.
 from __future__ import annotations
 
 import datetime
+import difflib
+import json
 import os
 import shutil
 import subprocess
 import tempfile
 
-from proteus_mcp.donor_index import find_device, find_symbol, samples_dir
+from proteus_mcp.donor_index import build_index, find_device, find_symbol, samples_dir
 from proteus_mcp.pdsprj_format import GRID, TERMINAL_SYMBOLS, PdsprjError, PdsprjProject
 
 _LAST_PROJECT = ""
@@ -27,6 +29,11 @@ _REF_PREFIX = {
     "CAPACITOR": "C",
     "INDUCTOR": "L",
     "INDUCTORS": "L",
+}
+
+# Closest substitutes offered when the requested device is not in any donor.
+DEVICE_SUBSTITUTES = {
+    "BAT85": ("BAT54", "BAT42", "1N5819", "1N4148"),
 }
 
 
@@ -189,16 +196,82 @@ def _atomic_write(path, data):
         raise
 
 
+def _state_file():
+    root = os.environ.get("PROTEUS_MCP_STATE")
+    if not root:
+        root = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    folder = os.path.join(root, "proteus_mcp")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "active_sheets.json")
+
+
+def _sheet_key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _load_active_sheet(path):
+    key = _sheet_key(path)
+    if key in _ACTIVE_SHEET:
+        return _ACTIVE_SHEET[key]
+    try:
+        with open(_state_file(), encoding="utf-8") as handle:
+            saved = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+    value = saved.get(key) if isinstance(saved, dict) else None
+    if value is not None:
+        _ACTIVE_SHEET[key] = value
+    return value
+
+
+def _store_active_sheet(path, sheet):
+    key = _sheet_key(path)
+    _ACTIVE_SHEET[key] = sheet
+    saved = {}
+    try:
+        with open(_state_file(), encoding="utf-8") as handle:
+            loaded = json.load(handle)
+        if isinstance(loaded, dict):
+            saved = loaded
+    except (OSError, json.JSONDecodeError):
+        saved = {}
+    saved[key] = sheet
+    try:
+        with open(_state_file(), "w", encoding="utf-8") as handle:
+            json.dump(saved, handle)
+    except OSError:
+        pass
+
+
 def _sheet_arg(args, path):
     if args.get("sheet") is not None and args.get("sheet") != "":
         sheet = args.get("sheet")
         if isinstance(sheet, str) and sheet.strip().isdigit():
             return int(sheet.strip())
         return sheet
-    active = _ACTIVE_SHEET.get(os.path.normcase(path))
+    active = _load_active_sheet(path)
     if active is not None:
         return active
     return 0
+
+
+def _legacy_error(project):
+    """Return an error if this project is older than the CDB v7 writer supports."""
+    version = project.cdb.version if project.cdb is not None else None
+    meta = project.metadata()
+    release = str(meta.get("RELEASE") or "")
+    filever = str(meta.get("FILEVER") or "")
+    old_release = release.isdigit() and int(release) < 816
+    old_filever = filever.isdigit() and int(filever) < 847
+    if version is not None and version >= 7 and not old_release and not old_filever:
+        return None
+    shown = version if version is not None else "missing"
+    return _fail(
+        f"Project is in an older Proteus format (CDB v{shown}). Open and save it in Proteus 8.16 first.",
+        cdb_version=version,
+        release=release or None,
+        filever=filever or None,
+    )
 
 
 def _load(path):
@@ -280,25 +353,42 @@ def tool_proteus_create_sheet(args):
     project, err = _load(path)
     if err:
         return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
+    name = (args.get("name") or "").strip()
+    title = (args.get("title") or name).strip()
+    if not title:
+        return _fail("name or title is required")
+    root_before = project.sheets()[0]
     try:
         created = project.add_sheet(title)
+        if name and name != created["dsn_name"]:
+            project.rename_sheet(created["dsn_name"], title, dsn_name=name)
+            created["dsn_name"] = name
     except PdsprjError as exc:
         return _fail(str(exc), project_path=path)
 
     def verify(reparsed):
-        titles = [sheet.get("title") for sheet in reparsed.sheets()]
-        if title not in titles:
+        sheets = reparsed.sheets()
+        if sheets[0].get("dsn_name") != root_before.get("dsn_name") or sheets[0].get("title") != root_before.get("title"):
+            return "Root sheet changed while creating a new sheet."
+        match = [sheet for sheet in sheets if sheet.get("title") == title]
+        if not match:
             return "New sheet title was not present after re-read."
+        if name and not any(sheet.get("dsn_name") == name for sheet in sheets):
+            return "New sheet name was not present after re-read."
         return None
 
     backup = _commit(path, project, verify)
     if isinstance(backup, dict):
         return backup
-    _ACTIVE_SHEET[os.path.normcase(path)] = created["dsn_name"]
+    _store_active_sheet(path, created["dsn_name"])
     return _ok(
         "sheet_created",
         project_path=path,
         sheet=created["dsn_name"],
+        name=created["dsn_name"],
         title=title,
         backup=backup,
         note="The new sheet has no border.",
@@ -330,6 +420,7 @@ def tool_proteus_switch_sheet(args):
         blocked = _refuse_if_open(path, args)
         if blocked:
             return blocked
+        # Sheet title edits on legacy files opened cleanly in the 8.16 hardware test.
         try:
             project.rename_sheet(name, title)
         except PdsprjError as exc:
@@ -347,7 +438,7 @@ def tool_proteus_switch_sheet(args):
         project, err = _load(path)
         if err:
             return err
-    _ACTIVE_SHEET[os.path.normcase(path)] = directory.name
+    _store_active_sheet(path, directory.name)
     sheets = project.sheets()
     current = next((sheet for sheet in sheets if sheet.get("dsn_name") == directory.name), None)
     return _ok(
@@ -388,10 +479,100 @@ def _resolve_donor(project, device, args):
     found = find_device(device, samples=args.get("samples_dir"), donors=args.get("donors"))
     if found:
         return found["path"], None
+    suggestions = _device_suggestions(device, args)
+    if _flag(args, "substitute") and suggestions:
+        replacement = suggestions[0]
+        found = find_device(replacement, samples=args.get("samples_dir"), donors=args.get("donors"))
+        if found:
+            return found["path"], {"requested": device, "placed": replacement, "suggestions": suggestions}
+    listed = ", ".join(suggestions) if suggestions else "none"
     return None, _fail(
-        f"No donor project places device {device}. Pass donor_path, or set PROTEUS_DONORS.",
+        f"No donor project places device {device}. Closest donor devices: {listed}. Pass donor_path, or set PROTEUS_DONORS.",
         samples_dir=samples_dir(args.get("samples_dir")),
+        suggestions=suggestions,
     )
+
+
+def _device_suggestions(device, args):
+    index = build_index(samples=args.get("samples_dir"), donors=args.get("donors"))
+    available = []
+    for record in index.get("devices", {}).values():
+        name = record.get("device")
+        if name and name not in available:
+            available.append(name)
+    preferred = [name for name in DEVICE_SUBSTITUTES.get(device.upper(), ()) if find_device(name, samples=args.get("samples_dir"), donors=args.get("donors"))]
+    close = difflib.get_close_matches(device.upper(), [name.upper() for name in available], n=5, cutoff=0.45)
+    ordered = []
+    for name in preferred + [item for item in available if item.upper() in close]:
+        if name not in ordered and name.upper() != device.upper():
+            ordered.append(name)
+    return ordered[:5]
+
+
+def _donor_component_value(donor, device):
+    donor_proj = PdsprjProject.open(donor)
+    for sheet in donor_proj.sheets():
+        if not sheet.get("decoded"):
+            continue
+        for component in donor_proj.components(sheet["index"]):
+            if (component.get("device") or "").upper() == device.upper():
+                return component.get("value") or ""
+    return ""
+
+
+def _offset_component_labels(project, sheet, ref):
+    """Place ref and value outside the rotated pin bounding box."""
+    components = project.components(sheet)
+    match = next((item for item in components if item.get("ref") == ref), None)
+    if not match:
+        return
+    xs = [match["x"]]
+    ys = [match["y"]]
+    for pin in match.get("pins") or []:
+        if "x" in pin and "y" in pin:
+            xs.append(pin["x"])
+            ys.append(pin["y"])
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    _, sec = project._resolve_section(sheet)
+    for obj in sec.objects or []:
+        if obj.get("type") != "component" or obj["labels"][0]["text"] != ref:
+            continue
+        if (max_y - min_y) > (max_x - min_x):
+            obj["labels"][0]["xy"] = [min_x - GRID, (min_y + max_y) // 2]
+            obj["labels"][1]["xy"] = [max_x + GRID // 2, (min_y + max_y) // 2]
+        else:
+            obj["labels"][0]["xy"] = [min_x, max_y + GRID // 2]
+            obj["labels"][1]["xy"] = [min_x, min_y - GRID]
+        obj["labels"][2]["xy"] = [min_x - GRID, min_y - GRID]
+        obj["labels"][3]["xy"] = [min_x - GRID, min_y - 2 * GRID]
+        return
+
+
+def _offset_terminal_label(project, sheet, x, y):
+    _, sec = project._resolve_section(sheet)
+    for obj in sec.objects or []:
+        if obj.get("type") == "terminal" and obj["origin"] == [int(x), int(y)]:
+            obj["label"]["xy"] = [int(x) + GRID, int(y) - GRID]
+            return
+
+
+def _offset_wire_label(project, sheet, label):
+    _, sec = project._resolve_section(sheet)
+    for obj in sec.objects or []:
+        if obj.get("type") != "wire":
+            continue
+        for item in obj.get("labels") or []:
+            if item.get("text") != label or not obj.get("points"):
+                continue
+            points = obj["points"]
+            mid_x = (points[0][0] + points[-1][0]) // 2
+            mid_y = (points[0][1] + points[-1][1]) // 2
+            horizontal = abs(points[-1][0] - points[0][0]) >= abs(points[-1][1] - points[0][1])
+            if horizontal:
+                item["xy"] = [mid_x, mid_y + GRID // 2]
+            else:
+                item["xy"] = [mid_x + GRID // 2, mid_y]
 
 
 def tool_proteus_place_device(args):
@@ -410,19 +591,28 @@ def tool_proteus_place_device(args):
     project, err = _load(path)
     if err:
         return err
-    donor, err = _resolve_donor(project, device, args)
-    if err:
-        return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
+    donor, substitution = _resolve_donor(project, device, args)
+    if substitution and isinstance(substitution, dict) and substitution.get("error"):
+        return substitution
+    if not donor:
+        return substitution
+    placed_device = device
+    if isinstance(substitution, dict) and substitution.get("placed"):
+        placed_device = substitution["placed"]
     sheet = _sheet_arg(args, path)
-    ref = (args.get("ref") or "").strip() or _next_ref(project, device)
-    value = args.get("value")
-    if value is None:
-        value = ""
+    ref = (args.get("ref") or "").strip() or _next_ref(project, placed_device)
+    if args.get("value") is None:
+        value = _donor_component_value(donor, placed_device)
+    else:
+        value = args.get("value")
     rotation = float(args.get("rotation") or 0)
     try:
         placed = project.add_component_from_donor(
             str(donor),
-            device,
+            placed_device,
             ref,
             str(value),
             int(args["x"]),
@@ -433,6 +623,7 @@ def tool_proteus_place_device(args):
         )
     except (OSError, PdsprjError, ValueError) as exc:
         return _fail(str(exc), project_path=path, donor_path=str(donor))
+    _offset_component_labels(project, sheet, ref)
 
     def verify(reparsed):
         matches = [item for item in reparsed.components(sheet) if item.get("ref") == ref]
@@ -441,12 +632,17 @@ def tool_proteus_place_device(args):
         item = matches[0]
         if int(item["x"]) != int(args["x"]) or int(item["y"]) != int(args["y"]):
             return "Placed component coordinates did not match after re-read."
+        if item.get("value") != str(value):
+            return "Placed component value did not match after re-read."
         return None
 
     backup = _commit(path, project, verify)
     if isinstance(backup, dict):
         return backup
-    return _ok("device_placed", project_path=path, donor_path=str(donor), backup=backup, **placed)
+    extra = {}
+    if isinstance(substitution, dict) and substitution.get("placed"):
+        extra["substitution"] = substitution
+    return _ok("device_placed", project_path=path, donor_path=str(donor), backup=backup, **placed, **extra)
 
 
 def tool_proteus_edit_component(args):
@@ -465,9 +661,12 @@ def tool_proteus_edit_component(args):
     project, err = _load(path)
     if err:
         return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
     sheet = args.get("sheet")
     if sheet is None or sheet == "":
-        sheet = _ACTIVE_SHEET.get(os.path.normcase(path))
+        sheet = _load_active_sheet(path)
     try:
         edited = project.edit_component(
             ref,
@@ -516,6 +715,9 @@ def tool_proteus_delete_component(args):
     project, err = _load(path)
     if err:
         return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
     sheet = args.get("sheet")
     if sheet is None or sheet == "":
         sheet = _sheet_arg(args, path)
@@ -540,12 +742,35 @@ def tool_proteus_delete_component(args):
 
 
 def _pin_spec(pin):
+    """JSON integers are zero-based indexes. Strings stay strings and match pin name or number."""
+    if isinstance(pin, bool) or pin is None:
+        return pin
     if isinstance(pin, int):
         return pin
-    text = str(pin).strip()
-    if text.isdigit():
-        return int(text)
-    return text
+    return str(pin).strip()
+
+
+def _pin_endpoint(project, sheet, ref, pin):
+    spec = _pin_spec(pin)
+    component = next((item for item in project.components(sheet) if item.get("ref", "").upper() == str(ref).upper()), None)
+    if component is None:
+        return None
+    pins = component.get("pins") or []
+    slot = None
+    if isinstance(spec, int):
+        if 0 <= spec < len(pins):
+            slot = spec
+    else:
+        wanted = str(spec).upper()
+        for index, item in enumerate(pins):
+            if str(item.get("name") or "").upper() == wanted or str(item.get("number") or "").upper() == wanted:
+                slot = index
+                break
+    if slot is None or slot >= len(pins):
+        return None
+    chosen = pins[slot]
+    pname = chosen.get("name") or chosen.get("number") or str(slot + 1)
+    return f"{component['ref']}.{pname}"
 
 
 def tool_proteus_draw_wire(args):
@@ -559,12 +784,18 @@ def tool_proteus_draw_wire(args):
     project, err = _load(path)
     if err:
         return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
     sheet = _sheet_arg(args, path)
     points = args.get("points")
     from_ref = args.get("from_ref")
     to_ref = args.get("to_ref")
+    before_ids = {wire.get("id") for wire in project.wires(sheet)}
     try:
         if from_ref and to_ref:
+            if args.get("from_pin") is None or args.get("to_pin") is None:
+                return _fail("from_pin and to_pin are required")
             drawn = project.add_wire(
                 from_pin=(from_ref, _pin_spec(args.get("from_pin"))),
                 to_pin=(to_ref, _pin_spec(args.get("to_pin"))),
@@ -584,27 +815,47 @@ def tool_proteus_draw_wire(args):
     except (PdsprjError, KeyError, TypeError, ValueError) as exc:
         return _fail(str(exc), project_path=path)
 
+    label = args.get("label") or args.get("name")
+    if label:
+        _offset_wire_label(project, sheet, label)
+
     def verify(reparsed):
         wires = reparsed.wires(sheet)
-        if not any(wire.get("id") for wire in wires):
+        if not wires:
             return "Wire was not present after re-read."
         if from_ref and to_ref:
+            left = _pin_endpoint(reparsed, sheet, from_ref, args.get("from_pin"))
+            right = _pin_endpoint(reparsed, sheet, to_ref, args.get("to_pin"))
+            if not left or not right:
+                return "Requested pins were not found after re-read."
             nets = reparsed.nets(sheet)
-            joined = False
-            for members in nets.values():
-                left = any(item.upper().startswith(str(from_ref).upper() + ".") for item in members)
-                right = any(item.upper().startswith(str(to_ref).upper() + ".") for item in members)
-                if left and right:
-                    joined = True
-                    break
+            joined = any(left in members and right in members for members in nets.values())
             if not joined:
-                return "Wired pins were not on the same net after re-read."
+                return f"Pins {left} and {right} were not on the same net after re-read."
         return None
 
     backup = _commit(path, project, verify)
     if isinstance(backup, dict):
         return backup
-    return _ok("wire_drawn", project_path=path, backup=backup, **_jsonable(drawn))
+    reparsed, err = _load(path)
+    if err:
+        return err
+    wanted = {tuple(point) for point in (drawn.get("points") or [])}
+    stable = None
+    for wire in reparsed.wires(sheet):
+        have = {tuple(point) for point in (wire.get("points") or [])}
+        if wanted and wanted == have:
+            stable = wire
+            break
+    if stable is None:
+        wires = reparsed.wires(sheet)
+        stable = wires[-1] if wires else None
+    payload = _jsonable(drawn)
+    if stable:
+        payload["wire_id"] = stable["id"]
+        payload["id"] = stable["id"]
+        payload["points"] = _jsonable(stable["points"])
+    return _ok("wire_drawn", project_path=path, backup=backup, **payload)
 
 
 def _terminal_donor(project, kind, args):
@@ -636,6 +887,9 @@ def tool_proteus_place_terminal(args):
     project, err = _load(path)
     if err:
         return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
     donor, err = _terminal_donor(project, kind, args)
     if err:
         return err
@@ -659,11 +913,18 @@ def tool_proteus_place_terminal(args):
         )
     except (PdsprjError, ValueError) as exc:
         return _fail(str(exc), project_path=path)
+    if label:
+        _offset_terminal_label(project, sheet, args["x"], args["y"])
 
     def verify(reparsed):
         terminals = reparsed.terminals(sheet)
         if not any(item.get("x") == int(args["x"]) and item.get("y") == int(args["y"]) for item in terminals):
             return "Terminal was not present after re-read."
+        if connect is not None:
+            endpoint = _pin_endpoint(reparsed, sheet, connect[0], connect[1])
+            nets = reparsed.nets(sheet)
+            if not endpoint or not any(endpoint in members for members in nets.values()):
+                return "Connected pin was not on a net after re-read."
         return None
 
     backup = _commit(path, project, verify)
@@ -721,6 +982,9 @@ def tool_proteus_place_net_label(args):
     project, err = _load(path)
     if err:
         return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
     sheet = _sheet_arg(args, path)
     wire_index = args.get("wire_index")
     try:
@@ -739,6 +1003,11 @@ def tool_proteus_place_net_label(args):
         )
     except (PdsprjError, ValueError) as exc:
         return _fail(str(exc), project_path=path)
+    _offset_wire_label(project, sheet, name)
+    placed_label = next((item for item in project.labels(sheet) if item.get("text") == name), None)
+    if placed_label:
+        placed["x"] = placed_label["x"]
+        placed["y"] = placed_label["y"]
 
     def verify(reparsed):
         labels = reparsed.labels(sheet)
@@ -768,6 +1037,9 @@ def tool_proteus_add_note(args):
     project, err = _load(path)
     if err:
         return err
+    legacy = _legacy_error(project)
+    if legacy:
+        return legacy
     sheet = _sheet_arg(args, path)
     try:
         placed = project.add_note(str(text), int(args["x"]), int(args["y"]), sheet=sheet)

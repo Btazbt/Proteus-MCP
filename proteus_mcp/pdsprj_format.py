@@ -1983,11 +1983,11 @@ class PdsprjProject:
             else None
         )
         slot: int | None = None
-        if isinstance(pin_id, int):
+        # JSON integers are zero-based pin indexes. Strings match pin name or
+        # pin number exactly, so "1" is pin number 1 rather than index 1.
+        if isinstance(pin_id, int) and not isinstance(pin_id, bool):
             if 0 <= pin_id < len(comp["pointers"]):
                 slot = pin_id
-            elif 1 <= pin_id <= len(comp["pointers"]):
-                slot = pin_id - 1
         else:
             pid_u = str(pin_id).upper()
             for i in range(len(comp["pointers"])):
@@ -1997,10 +1997,6 @@ class PdsprjProject:
                 if i < len(lib_pins) and (lib_pins[i]["name"].upper() == pid_u or lib_pins[i]["number"].upper() == pid_u):
                     slot = i
                     break
-            if slot is None and pid_u.isdigit():
-                idx = int(pid_u) - 1
-                if 0 <= idx < len(comp["pointers"]):
-                    slot = idx
         if slot is None:
             raise PdsprjError(f"pin {pin_id!r} not found on {ref}")
 

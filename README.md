@@ -170,7 +170,13 @@ Stopped simulation text is `VSM debugging session has ended.` Other unrecognized
 
 Schematic coordinates are the same 10 nm units stored in the `.pdsprj` file (`0.1` inch = `254000`). Each schematic edit refuses a file that looks open in `PDS.EXE`, or that has a lock file, unless `force` is true. The first edit writes `<name>.bak.YYYYMMDD-N`. The write is atomic, and the tool returns `verified: true` only after the file re-parses and the change is present.
 
-`proteus_place_device` needs a donor project that already places that device. The donor index scans `PROTEUS_SAMPLES`, or `PROTEUS_DATA\SAMPLES`, or `C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\SAMPLES`, plus any paths in `PROTEUS_DONORS`. Pass `donor_path` to skip the index. If the target project already places the device, that project is the donor.
+`proteus_place_device` needs a donor project that already places that device. The donor index scans `PROTEUS_SAMPLES`, or `PROTEUS_DATA\SAMPLES`, or `C:\ProgramData\Labcenter Electronics\Proteus 8 Professional\SAMPLES`, plus any paths in `PROTEUS_DONORS`. Pass `donor_path` to skip the index. If the target project already places the device, that project is the donor. If the device is missing, the error lists the closest donor devices. Pass `substitute: true` to place the first of those instead. When `value` is omitted, the donor component's value is kept.
+
+Pin arguments that are strings match the pin name or pin number. A JSON integer is a zero-based pin index. `proteus_draw_wire` succeeds only when those specific pins share a net.
+
+Projects with `ROOT.CDB` older than version 7, or with a `PROJECT.XML` release older than Proteus 8.16, can be read. Sheet title changes are allowed. Any edit that adds, changes, or removes schematic objects is refused with `Project is in an older Proteus format (CDB v2). Open and save it in Proteus 8.16 first.` The version in that message is the file's CDB version.
+
+The active sheet is stored in `%LOCALAPPDATA%\proteus_mcp\active_sheets.json`, or under `PROTEUS_MCP_STATE`. `proteus_launch` returns an error when the window is a Fatal Error, Internal Exception, or Labcenter crash-report dialog.
 
 ## Known schematic gaps
 

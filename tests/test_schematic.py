@@ -13,6 +13,7 @@ from proteus_mcp.pdsprj_format import (
     parse_properties,
 )
 from proteus_mcp.schematic import (
+    _ACTIVE_SHEET,
     set_open_checker,
     tool_proteus_add_note,
     tool_proteus_create_sheet,
@@ -29,9 +30,9 @@ from proteus_mcp.schematic import (
 from proteus_mcp.server import TOOL_MAP, coerce_tool_args
 
 try:
-    from synthetic_pdsprj import write_donor_project, write_empty_project
+    from synthetic_pdsprj import write_donor_project, write_empty_project, write_legacy_project
 except ImportError:
-    from tests.synthetic_pdsprj import write_donor_project, write_empty_project
+    from tests.synthetic_pdsprj import write_donor_project, write_empty_project, write_legacy_project
 
 
 class FormatHelperTests(unittest.TestCase):
@@ -88,11 +89,21 @@ class SchematicToolTests(unittest.TestCase):
     def setUp(self):
         clear_cache()
         self.folder = tempfile.mkdtemp()
+        self.state = tempfile.mkdtemp()
+        self._old_state = os.environ.get("PROTEUS_MCP_STATE")
+        os.environ["PROTEUS_MCP_STATE"] = self.state
         self.path = write_empty_project(os.path.join(self.folder, "scratch.pdsprj"))
         self.donor = write_donor_project(os.path.join(self.folder, "donor.pdsprj"))
         set_open_checker(None)
+        self.addCleanup(self._restore_state)
         self.addCleanup(lambda: set_open_checker(None))
         self.addCleanup(clear_cache)
+
+    def _restore_state(self):
+        if self._old_state is None:
+            os.environ.pop("PROTEUS_MCP_STATE", None)
+        else:
+            os.environ["PROTEUS_MCP_STATE"] = self._old_state
 
     def _args(self, **extra):
         payload = {"project_path": self.path, "donor_path": self.donor, "samples_dir": self.folder}
@@ -194,6 +205,96 @@ class SchematicToolTests(unittest.TestCase):
         self.assertIsNone(second.get("backup"))
         backups = [name for name in os.listdir(self.folder) if ".bak." in name]
         self.assertEqual(len(backups), 1)
+
+    def test_legacy_cdb_v2_refuses_component_edits(self):
+        legacy = write_legacy_project(os.path.join(self.folder, "comb01.pdsprj"))
+        with open(legacy, "rb") as handle:
+            before = handle.read()
+        refused = tool_proteus_place_device({
+            "project_path": legacy,
+            "donor_path": self.donor,
+            "device": "RES",
+            "x": 0,
+            "y": 0,
+        })
+        self.assertIn("older Proteus format (CDB v2)", refused.get("error", ""))
+        self.assertIn("Proteus 8.16", refused["error"])
+        self.assertFalse(refused.get("verified"))
+        with open(legacy, "rb") as handle:
+            self.assertEqual(handle.read(), before)
+        renamed = tool_proteus_switch_sheet({
+            "project_path": legacy,
+            "name": "CCT000",
+            "title": "Legacy title",
+        })
+        self.assertTrue(renamed.get("verified"), renamed)
+        self.assertEqual(renamed["title"], "Legacy title")
+
+    def test_pin_strings_match_pin_numbers(self):
+        tool_proteus_place_device(self._args(device="RES", x=0, y=0, ref="R1"))
+        tool_proteus_place_device(self._args(device="RES", x=8 * GRID, y=0, ref="R2"))
+        wired = tool_proteus_draw_wire(self._args(from_ref="R1", from_pin="1", to_ref="R2", to_pin="1"))
+        self.assertTrue(wired.get("verified"), wired)
+        report = tool_proteus_read_schematic(self._args())
+        joined = [members for members in report["nets"].values() if "R1.1" in members and "R2.1" in members]
+        self.assertTrue(joined, report["nets"])
+        self.assertFalse(any("R1.2" in members and "R2.1" in members for members in report["nets"].values()))
+        self.assertEqual(wired["wire_id"], report["wires"][0]["id"])
+        indexed = tool_proteus_draw_wire(self._args(from_ref="R1", from_pin=1, to_ref="R2", to_pin=1))
+        self.assertTrue(indexed.get("verified"), indexed)
+        report = tool_proteus_read_schematic(self._args())
+        self.assertTrue(any("R1.2" in members and "R2.2" in members for members in report["nets"].values()), report["nets"])
+
+    def test_omitted_value_keeps_donor_value(self):
+        placed = tool_proteus_place_device(self._args(device="RES", x=0, y=0))
+        self.assertTrue(placed.get("verified"), placed)
+        self.assertEqual(placed["value"], "10k")
+
+    def test_rotated_labels_clear_the_symbol(self):
+        placed = tool_proteus_place_device(self._args(device="RES", x=0, y=0, rotation=90, ref="R9"))
+        self.assertTrue(placed.get("verified"), placed)
+        project = PdsprjProject.open(self.path)
+        component = project.components(0)[0]
+        pin_xs = [pin["x"] for pin in component["pins"]]
+        _, section = project._resolve_section(0)
+        labels = next(obj["labels"] for obj in section.objects if obj["type"] == "component")
+        self.assertLess(labels[0]["xy"][0], min(pin_xs))
+        self.assertGreater(labels[1]["xy"][0], max(pin_xs))
+
+    def test_missing_device_lists_close_donors(self):
+        write_donor_project(os.path.join(self.folder, "bat54.pdsprj"), device="BAT54", ref="D1", value="BAT54")
+        clear_cache()
+        result = tool_proteus_place_device({
+            "project_path": self.path,
+            "samples_dir": self.folder,
+            "device": "BAT85",
+            "x": 0,
+            "y": 0,
+        })
+        self.assertIn("BAT54", result.get("error", ""))
+        self.assertIn("BAT54", result.get("suggestions") or [])
+
+    def test_active_sheet_survives_a_new_process(self):
+        created = tool_proteus_create_sheet(self._args(name="Power", title="Power stage"))
+        self.assertTrue(created.get("verified"), created)
+        self.assertEqual(created["sheet"], "Power")
+        root = tool_proteus_read_schematic(self._args(sheet="CCT000"))
+        self.assertEqual(root["sheets"][0]["dsn_name"], "CCT000")
+        self.assertEqual(root["sheets"][0]["title"], "Root sheet")
+        _ACTIVE_SHEET.clear()
+        placed = tool_proteus_place_device({
+            "project_path": self.path,
+            "donor_path": self.donor,
+            "device": "RES",
+            "x": 0,
+            "y": 0,
+            "ref": "R7",
+        })
+        self.assertTrue(placed.get("verified"), placed)
+        report = tool_proteus_read_schematic({"project_path": self.path, "sheet": "Power"})
+        self.assertEqual(report["components"][0]["ref"], "R7")
+        root_again = tool_proteus_read_schematic({"project_path": self.path, "sheet": "CCT000"})
+        self.assertEqual(root_again["components"], [])
 
 
 if __name__ == "__main__":

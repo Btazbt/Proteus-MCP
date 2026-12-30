@@ -14,6 +14,17 @@
 - `proteus_read_schematic` returns sheets, components, wires, nets, terminals, labels, and notes.
 - `proteus_mcp/pdsprj_format.py` and [`docs/PDSPRJ_FORMAT.md`](docs/PDSPRJ_FORMAT.md). Format notes are credited to Fretzzz/proteus-mcp and Xedygen/proteus-mcp (both MIT). maneeshacooray/proteus-veiwer was a read-only reference.
 - Known gaps: no T-junction split of an existing wire; a part needs a donor that already places it; `0x28` graph records and legacy `0x00` probe records are kept verbatim; a new sheet has no border.
+
+### Fixed
+
+Hardware test of `18c7697` on Proteus 8.16:
+
+- Edits that change schematic objects are refused on CDB versions before 7, and on older `PROJECT.XML` releases. Those writes previously reported `verified: true` and then crashed Proteus. Sheet title changes remain allowed.
+- Pin strings match pin name or number. JSON integers are zero-based indexes. Wire verification checks the requested pins, not merely the two components.
+- `proteus_launch` returns an error for Fatal Error, Internal Exception, and crash-report dialogs.
+- Omitting `value` keeps the donor value. Component, terminal, and net labels are placed outside the rotated symbol or wire.
+- A missing donor device lists the closest donor devices. `substitute: true` places the first suggestion.
+- The active sheet is saved per project. `proteus_draw_wire` returns the wire id that `proteus_read_schematic` reports. `proteus_create_sheet` stores both `name` and `title`, and leaves the root sheet unchanged.
 - Schematic editing tools: `proteus_create_sheet`, `proteus_switch_sheet`, `proteus_place_device`, `proteus_edit_component`, `proteus_draw_wire`, `proteus_place_terminal`, `proteus_place_net_label`, `proteus_add_note`, `proteus_save_project`, and `proteus_delete_component`.
 
 ### Fixed

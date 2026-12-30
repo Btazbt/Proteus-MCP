@@ -30,6 +30,7 @@ from proteus_mcp.server import (
     _elapsed_seconds,
     _output_text,
     blocking_dialog_title,
+    crash_dialog_title,
     choose_models_dir,
     classify_prospice_log,
     classify_status_bar,
@@ -114,6 +115,11 @@ class StatusAndArgsTests(unittest.TestCase):
         ])
         self.assertIn("Labcenter", body)
         self.assertIsNone(blocking_dialog_title(["Schematic Capture"]))
+        self.assertEqual(crash_dialog_title(["Fatal Error"]), "Fatal Error")
+        self.assertIn("Internal Exception", crash_dialog_title([
+            "Internal Exception: access violation in module VGDVC.DLL",
+        ]))
+        self.assertIsNone(crash_dialog_title(["Schematic Capture"]))
         self.assertEqual(_output_text(None), "")
         strip = find_doc_tab_strip([
             {"class": "LX_APPLN_DClkNoDC", "rect": (183, 181, 1884, 212), "text": ""},
