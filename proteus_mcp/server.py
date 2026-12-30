@@ -1594,10 +1594,14 @@ def tool_proteus_close(args):
         if blocked:
             return blocked
 
-    for window in wins:
-        user32.PostMessageW(window["hwnd"], WM_CLOSE, 0, 0)
-    time.sleep(0.6)
-    remaining_windows = find_proteus_windows()
+    remaining_windows = wins
+    for _ in range(4):
+        for window in remaining_windows:
+            user32.PostMessageW(window["hwnd"], WM_CLOSE, 0, 0)
+        time.sleep(0.6)
+        remaining_windows = find_proteus_windows()
+        if not remaining_windows:
+            break
     if not force:
         blocked = _blocked_by_dialog(remaining_windows, pids)
         if blocked:
@@ -1606,7 +1610,12 @@ def tool_proteus_close(args):
     if not remaining:
         return {"status": "closed", "pids": pids, "method": "WM_CLOSE"}
     if not force:
-        return {"status": "close_sent_still_open", "pids": pids, "remaining": remaining}
+        return {
+            "error": "Proteus is still open after WM_CLOSE.",
+            "status": "close_sent_still_open",
+            "pids": pids,
+            "remaining": remaining,
+        }
 
     killed = [_taskkill_image(image) for image in ("PDS.EXE", "ISIS.EXE", "ARES.EXE")]
     time.sleep(0.4)
@@ -2485,6 +2494,16 @@ except ImportError:  # running server.py as a loose file
 
 TOOLS.extend(SCHEMATIC_TOOLS)
 
+try:
+    from proteus_mcp.pcb import PCB_FILE_TOOLS
+    from proteus_mcp.pcb_gui import PCB_GUI_TOOLS
+except ImportError:
+    from pcb import PCB_FILE_TOOLS
+    from pcb_gui import PCB_GUI_TOOLS
+
+TOOLS.extend(PCB_FILE_TOOLS)
+TOOLS.extend(PCB_GUI_TOOLS)
+
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 
 
@@ -2509,7 +2528,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.6"
+                    "version": "1.1.0"
                 }
             }
         })

@@ -19,7 +19,7 @@ This repository continues the MIT-licensed npm package [@shfylqlby/proteus-mcp](
 | Maintainer | Brian C Thompson (@Btazbt) |
 | License | MIT ([LICENSE](LICENSE)) |
 
-Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.0.6 is the maintained line in this repository.
+Maintained by Brian C Thompson (@Btazbt); originally created by shfylqlby. Version 1.1.0 is the maintained line in this repository.
 
 Headless reading and writing of `.pdsprj` files follows the format notes in [Fretzzz/proteus-mcp](https://github.com/Fretzzz/proteus-mcp) (MIT, Copyright (c) 2026 Fretzzz) and [Xedygen/proteus-mcp](https://github.com/Xedygen/proteus-mcp) (MIT). [maneeshacooray/proteus-veiwer](https://github.com/maneeshacooray/proteus-veiwer) was used only as a read-only format reference; no code was copied from it. The specification is [`docs/PDSPRJ_FORMAT.md`](docs/PDSPRJ_FORMAT.md). The Python module in this repository is separate from those projects.
 
@@ -159,6 +159,10 @@ Tool results are JSON objects. Failures use an `error` string.
 | `proteus_add_note` | `text`, `x`, `y`, `project_path` | `note_added` |
 | `proteus_save_project` | `project_path` | `saved` after the file re-reads. Edits are already on disk |
 | `proteus_delete_component` | `ref`, `project_path` | `component_deleted` when the reference is gone from the re-read |
+| `proteus_set_footprint` | `ref`, `package`, `project_path` | `footprint_set` after the `PACKAGE` property re-reads |
+| `proteus_pcb_suggest_layout` | `project_path`, optional `sheet` | groups, edge parts, decoupling, routing order, trace widths, and a readable plan |
+| `proteus_pcb_auto_place` | `project_path`, optional `placement_grid` | placed and unplaced counts. Hardware-tested-pending |
+| `proteus_pcb_auto_route` | `project_path`, optional `route_all` | routed and unrouted counts. Hardware-tested-pending |
 
 `proteus_close` sends `WM_CLOSE` first. With `force: true`, `taskkill` runs only if a window is still open. `closed` means nothing remains; `close_sent_still_open` and `force_failed` mean a window is still there.
 
@@ -174,11 +178,23 @@ Schematic coordinates are the same 10 nm units stored in the `.pdsprj` file (`0.
 
 Pin arguments that are strings match the pin name or pin number. A JSON integer is a zero-based pin index. `proteus_draw_wire` succeeds only when those specific pins share a net.
 
+Component refs sit half a grid above the body, or to the left of a vertical body. Values sit half a grid below the body, or to the right of a vertical body. A net label on a bent wire is placed 127000 above the longest straight segment, or 127000 to the right of a vertical segment.
+
 Wire ids are hashes of the wire endpoints and the pins or terminals connected to that wire. `proteus_read_schematic`, `proteus_draw_wire`, and `proteus_place_terminal` report the same id. The id stays the same when a later edit moves other objects in the file. It changes only when that wire's endpoints or connections change.
 
 Projects with `ROOT.CDB` older than version 7, or with a `PROJECT.XML` release older than Proteus 8.16, can be read. Sheet title changes are allowed. Any edit that adds, changes, or removes schematic objects is refused with `Project is in an older Proteus format (CDB v2). Open and save it in Proteus 8.16 first.` The version in that message is the file's CDB version.
 
 The active sheet is stored in `%LOCALAPPDATA%\proteus_mcp\active_sheets.json`, or under `PROTEUS_MCP_STATE`. `proteus_launch` returns an error when the window is a Fatal Error, Internal Exception, or Labcenter crash-report dialog.
+
+## PCB tools
+
+`proteus_set_footprint` writes the component `PACKAGE` property. Common through-hole packages are `RES40`, `RES50`, `DIODE30`, `DO35`, `DO41`, `DIP04`, `DIP08`, `DIP14`, `DIP16`, and `TO92`. A package outside the project, the samples, and that list is refused unless `force_package` is true.
+
+`proteus_pcb_suggest_layout` reads the schematic and returns groups, edge parts, decoupling, routing order, and trace widths. It does not open Proteus and does not edit `ROOT.LYT`.
+
+`proteus_pcb_auto_place` and `proteus_pcb_auto_route` are hardware-tested-pending. They open the project, switch to PCB Layout, and use Tools > Auto Placer or Tools > Auto Router dialogs. They do not click the layout canvas. A missing board outline is an error: draw the board edge in PCB Layout, save, and run the tool again. Success requires placed/unplaced or routed/unrouted counts from the dialog or a screenshot OCR read. Crash dialogs are reported as errors.
+
+`ROOT.LYT` is copied through unchanged by the schematic file writer. This release does not decode the layout file.
 
 ## Known schematic gaps
 

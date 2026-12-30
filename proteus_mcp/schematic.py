@@ -12,6 +12,7 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -25,6 +26,78 @@ from proteus_mcp.pdsprj_format import (
     _decode_transform,
     _transform_point,
 )
+
+_CURSOR_RE = re.compile(
+    r"x:\s*\|?\s*([+-]?\d+(?:\.\d+)?).*?y:\s*\|?\s*([+-]?\d+(?:\.\d+)?)",
+    re.I | re.S,
+)
+_CURSOR_PAIR_RE = re.compile(
+    r"([+-]\d+\.\d+)\s*(?:y:\s*\|?\s*)?([+-]\d+\.\d+)",
+    re.I,
+)
+_SHEET_STATUS_RE = re.compile(
+    r"([A-Za-z0-9_][A-Za-z0-9_ .+-]{0,60})\s+-\s+([^\r\n|]{1,80})"
+)
+
+
+def parse_cursor_coords(text):
+    """Read Proteus status-bar cursor x/y. Values are schematic units as displayed."""
+    if not text:
+        return None
+    cleaned = text.replace(",", "")
+    match = _CURSOR_RE.search(cleaned)
+    if match:
+        return float(match.group(1)), float(match.group(2))
+    pair = _CURSOR_PAIR_RE.search(cleaned)
+    if pair:
+        return float(pair.group(1)), float(pair.group(2))
+    y_match = re.search(
+        r"([+-]?\d+\.\d+)\s*y:\s*\|?\s*([+-]?\d+\.\d+)",
+        cleaned,
+        re.I,
+    )
+    if y_match:
+        return float(y_match.group(1)), float(y_match.group(2))
+    if "y:" in cleaned.lower():
+        loose = re.findall(r"[+-]?\d+\.\d+", cleaned)
+        if len(loose) >= 2:
+            return float(loose[-2]), float(loose[-1])
+    return None
+
+
+def clean_status_text(text):
+    """Drop control characters such as BEL and turn separators into spaces."""
+    if not text:
+        return ""
+    cleaned = "".join(ch if ord(ch) >= 32 else " " for ch in str(text))
+    cleaned = cleaned.replace("|", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def parse_sheet_status(text):
+    """Return (name, title) from a status bar such as 'Power - Power stage'."""
+    cleaned = clean_status_text(text)
+    if not cleaned:
+        return None
+    matches = list(_SHEET_STATUS_RE.finditer(cleaned))
+    if matches:
+        name = matches[-1].group(1).strip().split()[-1]
+        title = matches[-1].group(2).strip()
+        title = re.split(r"\s{2,}|\bx:", title, maxsplit=1, flags=re.I)[0].strip()
+        if name and title:
+            return name, title
+    tokens = [tok for tok in cleaned.split() if tok.lower() not in ("no", "messages", "message", "message(s)")]
+    if not tokens:
+        return None
+    joined = cleaned.lower()
+    if "toolbar" in joined or "schematic capture" in joined:
+        return None
+    name = tokens[0]
+    title = " ".join(tokens[1:]) if len(tokens) > 1 else name
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]{0,40}", name):
+        return None
+    return name, title
+
 
 _LAST_PROJECT = ""
 _ACTIVE_SHEET = {}
@@ -675,13 +748,23 @@ def _component_body_box(project, component):
             ys.append(pin["y"])
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
-    # A vertical two-pin part has pin endpoints on one line. Give the body width.
-    if max_x - min_x < GRID:
-        min_x -= GRID // 2
-        max_x += GRID // 2
-    if max_y - min_y < GRID:
-        min_y -= GRID // 2
-        max_y += GRID // 2
+    # Pin endpoints do not bound a diode triangle or a SOT body. Keep at least
+    # half a grid of body on every side of the origin.
+    min_x = min(min_x, component["x"] - GRID // 2)
+    max_x = max(max_x, component["x"] + GRID // 2)
+    min_y = min(min_y, component["y"] - GRID // 2)
+    max_y = max(max_y, component["y"] + GRID // 2)
+    device = (component.get("device") or "").upper()
+    rot = int(round(float(component.get("rotation") or 0))) % 180
+    if device.startswith(("1N", "BAT", "LED", "DIODE")) or "DIODE" in device:
+        # A horizontal diode body rises about one grid above the pin line.
+        # A rotated diode needs the same clearance on the axis across the pins.
+        if rot == 90:
+            min_x = min(min_x, component["x"] - GRID)
+            max_x = max(max_x, component["x"] + GRID)
+        else:
+            min_y = min(min_y, component["y"] - GRID)
+            max_y = max(max_y, component["y"] + GRID)
     return min_x, min_y, max_x, max_y
 
 
@@ -722,35 +805,62 @@ def _offset_component_labels(project, sheet, ref, donor=None, device=None):
     if target is None:
         return
 
-    placed_rot = int(round(float(match.get("rotation") or 0) * 10))
-    placed_mirror = int(match.get("mirror") or 0)
-    donor_offsets = _donor_label_offsets(donor, device or match.get("device") or "") if donor else None
-    if donor_offsets and len(donor_offsets) >= 2:
-        donor_rot = donor_offsets[0][2]
-        donor_mirror = donor_offsets[0][3]
-        for index in (0, 1):
-            dx, dy = donor_offsets[index][0], donor_offsets[index][1]
-            # Undo the donor orientation, then apply the placed orientation.
-            ux, uy = _transform_point(dx, dy, -donor_rot, donor_mirror)
-            px, py = _transform_point(ux, uy, placed_rot, placed_mirror)
-            target["labels"][index]["xy"] = [match["x"] + px, match["y"] + py]
-
+    # Always place from this part's body. Donor offsets can sit on another
+    # instance and leave the value beside a different part.
     ref_text = target["labels"][0]["text"]
-    value_text = target["labels"][1]["text"]
-    ref_box = _label_box(target["labels"][0]["xy"][0], target["labels"][0]["xy"][1], ref_text)
-    value_box = _label_box(target["labels"][1]["xy"][0], target["labels"][1]["xy"][1], value_text)
-    body_box = (min_x, min_y, max_x, max_y)
-    needs_place = (
-        _boxes_overlap(ref_box, body_box)
-        or _boxes_overlap(value_box, body_box)
-        or _boxes_overlap(ref_box, value_box)
-    )
-    if needs_place or not donor_offsets:
-        # Stack the ref above the body and the value below it.
-        target["labels"][0]["xy"] = [min_x, max_y + GRID // 2]
+    vertical = (max_y - min_y) > (max_x - min_x)
+    mid_y = (min_y + max_y) // 2
+    diode = (match.get("device") or "").upper().startswith(("1N", "BAT", "LED", "DIODE"))
+    ref_clear = _TEXT_HEIGHT + GRID // 2 if diode else GRID // 2
+    if vertical:
+        target["labels"][0]["xy"] = [min_x - GRID // 2 - _text_width(ref_text), mid_y]
+        target["labels"][1]["xy"] = [max_x + GRID // 2, mid_y]
+    else:
+        target["labels"][0]["xy"] = [min_x, max_y + ref_clear]
         target["labels"][1]["xy"] = [min_x, min_y - GRID // 2 - _TEXT_HEIGHT]
+    if (target["labels"][1].get("text") or "") == "<TEXT>":
+        target["labels"][1]["text"] = match.get("value") or target["labels"][1]["text"]
     target["labels"][2]["xy"] = [min_x, min_y - GRID]
     target["labels"][3]["xy"] = [min_x, min_y - 2 * GRID]
+    _tidy_sheet_labels(project, sheet)
+
+
+def _label_hits(label, obstacles):
+    text = label.get("text") or ""
+    if not text or text == "<TEXT>":
+        return False
+    box = _label_box(label["xy"][0], label["xy"][1], text)
+    # Proteus anchors can sit on either edge of the glyphs, so test both sides.
+    flipped = (box[0], label["xy"][1] - _TEXT_HEIGHT, box[2], label["xy"][1])
+    return any(_boxes_overlap(box, other) or _boxes_overlap(flipped, other) for other in obstacles)
+
+
+def _tidy_sheet_labels(project, sheet):
+    """Move ref and value labels off neighboring bodies and labels already on the sheet."""
+    _, sec = project._resolve_section(sheet)
+    components = [obj for obj in sec.objects or [] if obj.get("type") == "component"]
+    bodies = {}
+    for component in project.components(sheet):
+        bodies[component.get("ref")] = _component_body_box(project, component)
+    placed_labels = []
+    for component in components:
+        ref = component["labels"][0]["text"]
+        obstacles = [box for other, box in bodies.items() if other != ref]
+        obstacles.extend(placed_labels)
+        for index in (0, 1):
+            label = component["labels"][index]
+            for _ in range(8):
+                if not _label_hits(label, obstacles):
+                    break
+                label["xy"][1] += GRID // 2
+            if label.get("text"):
+                placed_labels.append(_label_box(label["xy"][0], label["xy"][1], label["text"]))
+                placed_labels.append((
+                    label["xy"][0],
+                    label["xy"][1] - _TEXT_HEIGHT,
+                    label["xy"][0] + _text_width(label["text"]) + _LABEL_GAP,
+                    label["xy"][1],
+                ))
 
 
 def _offset_terminal_label(project, sheet, x, y):
@@ -761,24 +871,39 @@ def _offset_terminal_label(project, sheet, x, y):
             return
 
 
-def _offset_wire_label(project, sheet, label):
+def _offset_wire_label(project, sheet, label, wire_index=None):
     _, sec = project._resolve_section(sheet)
-    for obj in sec.objects or []:
-        if obj.get("type") != "wire":
+    wires = [obj for obj in sec.objects or [] if obj.get("type") == "wire"]
+    chosen = wires[wire_index] if isinstance(wire_index, int) and 0 <= wire_index < len(wires) else None
+    for obj in wires:
+        if chosen is not None and obj is not chosen:
             continue
-        for item in obj.get("labels") or []:
-            if item.get("text") != label or not obj.get("points"):
+        matches = [item for item in obj.get("labels") or [] if item.get("text") == label]
+        if chosen is not None and matches:
+            matches = matches[-1:]
+        for item in matches:
+            if not obj.get("points"):
                 continue
             points = obj["points"]
-            mid_x = (points[0][0] + points[-1][0]) // 2
-            mid_y = (points[0][1] + points[-1][1]) // 2
-            horizontal = abs(points[-1][0] - points[0][0]) >= abs(points[-1][1] - points[0][1])
-            if horizontal:
-                wire_y = points[0][1] if points[0][1] == points[-1][1] else mid_y
-                item["xy"] = [mid_x, wire_y + 127000]
+            best = None
+            for start, end in zip(points, points[1:]):
+                if start[0] != end[0] and start[1] != end[1]:
+                    continue
+                length = abs(end[0] - start[0]) + abs(end[1] - start[1])
+                if best is None or length > best[0]:
+                    best = (length, start, end)
+            if best is None:
+                start, end = points[0], points[-1]
             else:
-                wire_x = points[0][0] if points[0][0] == points[-1][0] else mid_x
-                item["xy"] = [wire_x + 127000, mid_y]
+                _, start, end = best
+            mid_x = (start[0] + end[0]) // 2
+            mid_y = (start[1] + end[1]) // 2
+            if start[1] == end[1]:
+                item["xy"] = [mid_x, start[1] + 127000]
+                item["transform"] = b"\x00\x00\x00\x00\x00\x00"
+            else:
+                item["xy"] = [start[0] + 127000, mid_y]
+                item["transform"] = b"\x84\x03\x00\x00\x00\x00"
 
 
 def tool_proteus_place_device(args):
@@ -1218,8 +1343,9 @@ def tool_proteus_place_net_label(args):
             wire_index = _nearest_wire(project, sheet, int(args["x"]), int(args["y"]))
             if wire_index is None:
                 return _fail("No wire is close enough to those coordinates.")
+        wire_index = int(wire_index)
         placed = project.add_net_label(
-            int(wire_index),
+            wire_index,
             name,
             x=None if args.get("x") is None else int(args["x"]),
             y=None if args.get("y") is None else int(args["y"]),
@@ -1227,8 +1353,13 @@ def tool_proteus_place_net_label(args):
         )
     except (PdsprjError, ValueError) as exc:
         return _fail(str(exc), project_path=path)
-    _offset_wire_label(project, sheet, name)
-    placed_label = next((item for item in project.labels(sheet) if item.get("text") == name), None)
+    _offset_wire_label(project, sheet, name, wire_index)
+    wires_now = project.wires(sheet)
+    chosen_id = wires_now[wire_index]["id"] if 0 <= wire_index < len(wires_now) else None
+    placed_label = next(
+        (item for item in project.labels(sheet) if item.get("text") == name and item.get("wire") == chosen_id),
+        None,
+    )
     if placed_label:
         placed["x"] = placed_label["x"]
         placed["y"] = placed_label["y"]
@@ -1242,7 +1373,32 @@ def tool_proteus_place_net_label(args):
     backup = _commit(path, project, verify)
     if isinstance(backup, dict):
         return backup
-    return _ok("net_label_placed", project_path=path, backup=backup, **placed)
+    reparsed, err = _load(path)
+    if err:
+        return err
+    wires = reparsed.wires(sheet)
+    chosen = None
+    if 0 <= int(wire_index) < len(wires):
+        chosen = wires[int(wire_index)]
+    saved = None
+    if chosen is not None:
+        saved = next(
+            (
+                item for item in reparsed.labels(sheet)
+                if item.get("text") == name and item.get("wire") == chosen.get("id")
+            ),
+            None,
+        )
+    payload = dict(placed)
+    if chosen is not None:
+        mapping = _stable_wire_map(reparsed, sheet)
+        payload["wire_id"] = mapping.get(chosen.get("id"), chosen.get("id"))
+        payload["wire"] = payload["wire_id"]
+        payload["wire_index"] = int(wire_index)
+    if saved:
+        payload["x"] = saved["x"]
+        payload["y"] = saved["y"]
+    return _ok("net_label_placed", project_path=path, backup=backup, **payload)
 
 
 def tool_proteus_add_note(args):
@@ -1296,7 +1452,11 @@ def tool_proteus_save_project(args):
         return err
     try:
         sheets = project.sheets()
-    except PdsprjError as exc:
+        for sheet in sheets:
+            if sheet.get("decoded"):
+                _tidy_sheet_labels(project, sheet["index"])
+        project.save(path)
+    except (PdsprjError, OSError) as exc:
         return _fail(str(exc), project_path=path)
     return _ok(
         "saved",

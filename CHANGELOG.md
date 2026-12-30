@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.0
+
+### Fixed
+
+- Component values stay beside their own body. Diode refs clear the symbol body. A net label on a bent wire follows the longest straight segment and sits 127000 off that segment. `proteus_place_net_label` returns the same stable wire id as `proteus_read_schematic`.
+
+### Added
+
+- `proteus_set_footprint` sets a component `PACKAGE` property.
+- `proteus_pcb_suggest_layout` returns an offline placement and routing plan.
+- `proteus_pcb_auto_place` and `proteus_pcb_auto_route` drive the PCB Layout menus and dialogs. They are hardware-tested-pending.
+- `ROOT.LYT` stays preserved verbatim and is not decoded.
+
 ## 1.0.6
 
 ### Changed
