@@ -675,13 +675,16 @@ def _component_body_box(project, component):
             ys.append(pin["y"])
     min_x, max_x = min(xs), max(xs)
     min_y, max_y = min(ys), max(ys)
-    # A vertical two-pin part has pin endpoints on one line. Give the body width.
-    if max_x - min_x < GRID:
-        min_x -= GRID // 2
-        max_x += GRID // 2
-    if max_y - min_y < GRID:
-        min_y -= GRID // 2
-        max_y += GRID // 2
+    # Pin endpoints do not bound a diode triangle or a SOT body. Keep at least
+    # half a grid of body on every side of the origin.
+    min_x = min(min_x, component["x"] - GRID // 2)
+    max_x = max(max_x, component["x"] + GRID // 2)
+    min_y = min(min_y, component["y"] - GRID // 2)
+    max_y = max(max_y, component["y"] + GRID // 2)
+    device = (component.get("device") or "").upper()
+    if device.startswith(("1N", "BAT", "LED", "DIODE")) or "DIODE" in device:
+        min_y = min(min_y, component["y"] - GRID)
+        max_y = max(max_y, component["y"] + GRID)
     return min_x, min_y, max_x, max_y
 
 
@@ -722,31 +725,15 @@ def _offset_component_labels(project, sheet, ref, donor=None, device=None):
     if target is None:
         return
 
-    placed_rot = int(round(float(match.get("rotation") or 0) * 10))
-    placed_mirror = int(match.get("mirror") or 0)
-    donor_offsets = _donor_label_offsets(donor, device or match.get("device") or "") if donor else None
-    if donor_offsets and len(donor_offsets) >= 2:
-        donor_rot = donor_offsets[0][2]
-        donor_mirror = donor_offsets[0][3]
-        for index in (0, 1):
-            dx, dy = donor_offsets[index][0], donor_offsets[index][1]
-            # Undo the donor orientation, then apply the placed orientation.
-            ux, uy = _transform_point(dx, dy, -donor_rot, donor_mirror)
-            px, py = _transform_point(ux, uy, placed_rot, placed_mirror)
-            target["labels"][index]["xy"] = [match["x"] + px, match["y"] + py]
-
+    # Always place from this part's body. Donor offsets can sit on another
+    # instance and leave the value beside a different part.
     ref_text = target["labels"][0]["text"]
-    value_text = target["labels"][1]["text"]
-    ref_box = _label_box(target["labels"][0]["xy"][0], target["labels"][0]["xy"][1], ref_text)
-    value_box = _label_box(target["labels"][1]["xy"][0], target["labels"][1]["xy"][1], value_text)
-    body_box = (min_x, min_y, max_x, max_y)
-    needs_place = (
-        _boxes_overlap(ref_box, body_box)
-        or _boxes_overlap(value_box, body_box)
-        or _boxes_overlap(ref_box, value_box)
-    )
-    if needs_place or not donor_offsets:
-        # Stack the ref above the body and the value below it.
+    vertical = (max_y - min_y) > (max_x - min_x)
+    mid_y = (min_y + max_y) // 2
+    if vertical:
+        target["labels"][0]["xy"] = [min_x - GRID // 2 - _text_width(ref_text), mid_y]
+        target["labels"][1]["xy"] = [max_x + GRID // 2, mid_y]
+    else:
         target["labels"][0]["xy"] = [min_x, max_y + GRID // 2]
         target["labels"][1]["xy"] = [min_x, min_y - GRID // 2 - _TEXT_HEIGHT]
     target["labels"][2]["xy"] = [min_x, min_y - GRID]
@@ -770,15 +757,23 @@ def _offset_wire_label(project, sheet, label):
             if item.get("text") != label or not obj.get("points"):
                 continue
             points = obj["points"]
-            mid_x = (points[0][0] + points[-1][0]) // 2
-            mid_y = (points[0][1] + points[-1][1]) // 2
-            horizontal = abs(points[-1][0] - points[0][0]) >= abs(points[-1][1] - points[0][1])
-            if horizontal:
-                wire_y = points[0][1] if points[0][1] == points[-1][1] else mid_y
-                item["xy"] = [mid_x, wire_y + 127000]
+            best = None
+            for start, end in zip(points, points[1:]):
+                if start[0] != end[0] and start[1] != end[1]:
+                    continue
+                length = abs(end[0] - start[0]) + abs(end[1] - start[1])
+                if best is None or length > best[0]:
+                    best = (length, start, end)
+            if best is None:
+                start, end = points[0], points[-1]
             else:
-                wire_x = points[0][0] if points[0][0] == points[-1][0] else mid_x
-                item["xy"] = [wire_x + 127000, mid_y]
+                _, start, end = best
+            mid_x = (start[0] + end[0]) // 2
+            mid_y = (start[1] + end[1]) // 2
+            if start[1] == end[1]:
+                item["xy"] = [mid_x, start[1] + 127000]
+            else:
+                item["xy"] = [start[0] + 127000, mid_y]
 
 
 def tool_proteus_place_device(args):
@@ -1242,7 +1237,18 @@ def tool_proteus_place_net_label(args):
     backup = _commit(path, project, verify)
     if isinstance(backup, dict):
         return backup
-    return _ok("net_label_placed", project_path=path, backup=backup, **placed)
+    reparsed, err = _load(path)
+    if err:
+        return err
+    saved = next((item for item in reparsed.labels(sheet) if item.get("text") == name), None)
+    payload = dict(placed)
+    if saved:
+        mapping = _stable_wire_map(reparsed, sheet)
+        payload["wire_id"] = mapping.get(saved.get("wire"), saved.get("wire"))
+        payload["wire"] = payload["wire_id"]
+        payload["x"] = saved["x"]
+        payload["y"] = saved["y"]
+    return _ok("net_label_placed", project_path=path, backup=backup, **payload)
 
 
 def tool_proteus_add_note(args):

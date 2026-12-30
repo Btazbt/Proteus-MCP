@@ -2485,6 +2485,16 @@ except ImportError:  # running server.py as a loose file
 
 TOOLS.extend(SCHEMATIC_TOOLS)
 
+try:
+    from proteus_mcp.pcb import PCB_FILE_TOOLS
+    from proteus_mcp.pcb_gui import PCB_GUI_TOOLS
+except ImportError:
+    from pcb import PCB_FILE_TOOLS
+    from pcb_gui import PCB_GUI_TOOLS
+
+TOOLS.extend(PCB_FILE_TOOLS)
+TOOLS.extend(PCB_GUI_TOOLS)
+
 TOOL_MAP = {t["name"]: t for t in TOOLS}
 
 
@@ -2509,7 +2519,7 @@ def handle_request(req):
                 },
                 "serverInfo": {
                     "name": "proteus-mcp",
-                    "version": "1.0.6"
+                    "version": "1.1.0"
                 }
             }
         })

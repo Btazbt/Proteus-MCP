@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 1.0.6 | Yes |
+| 1.1.0 | Yes |
+| 1.0.6 | No |
 | 1.0.5 | Yes |
 | 1.0.4 | Yes |
 | 1.0.3 | Yes |
